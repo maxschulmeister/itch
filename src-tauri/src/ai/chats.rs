@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use tauri::State;
 
-use crate::{storage, AppState};
+use crate::AppState;
 
 /// Metadata of one chat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -202,17 +202,7 @@ async fn with_chats<T: Send + 'static>(
     app_state: State<'_, AppState>,
     f: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let folder = app_state
-        .app_config
-        .read()
-        .expect("app_config read lock")
-        .notes_folder
-        .clone()
-        .ok_or("Open a notes folder to use chats.")?;
-    let chats = app_state.app_data_dir.join("chats");
-    tauri::async_runtime::spawn_blocking(move || f(&chats.join(storage::folder_key_of(&folder))))
-        .await
-        .map_err(|e| format!("Chat storage failed: {e}"))?
+    super::with_folder_data(&app_state, "chats", move |dir, _| f(dir)).await
 }
 
 #[tauri::command]

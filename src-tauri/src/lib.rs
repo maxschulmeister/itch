@@ -651,7 +651,7 @@ const DEFAULT_IGNORED_DIRS: &[&str] = &[
 ];
 
 /// Get the effective ignored directories from settings (or defaults if not customized).
-fn get_effective_ignored_dirs(settings: &Settings) -> Vec<String> {
+pub(crate) fn get_effective_ignored_dirs(settings: &Settings) -> Vec<String> {
     settings.ignored_patterns.clone().unwrap_or_else(|| {
         DEFAULT_IGNORED_DIRS.iter().map(|s| s.to_string()).collect()
     })
@@ -3766,6 +3766,10 @@ pub fn run() {
             ai::chats::ai_chat_delete,
             ai::chats::ai_chat_messages,
             ai::chats::ai_chat_append,
+            ai::checkpoints::ai_checkpoint_create,
+            ai::checkpoints::ai_checkpoint_restore,
+            ai::checkpoints::ai_checkpoint_changes,
+            ai::checkpoints::ai_checkpoint_diff,
             read_file_direct,
             save_file_direct,
             import_file_to_folder,

@@ -67,6 +67,16 @@ export class Native {
   /** The open `ai_prompt` channel of each session, and its next message index. */
   private aiChannels = new Map<string, { id: number; next: number }>();
   private chatIds = 0;
+  /** The ids of the next `ai_checkpoint_create` calls. Empty: no git. */
+  checkpoints: string[] = [];
+  /** When set, `ai_checkpoint_create` fails with this error. */
+  checkpointError: string | null = null;
+  /** The ids of the `ai_checkpoint_restore` calls. */
+  restores: string[] = [];
+  /** The reply of `ai_checkpoint_changes`. */
+  changedFiles: Args[] = [];
+  /** The reply of `ai_checkpoint_diff`. */
+  diffText = "";
   private settingsLoaded: Promise<void> = Promise.resolve();
 
   /** Holds `get_settings` replies until the returned function is called. */
@@ -291,6 +301,16 @@ export class Native {
         this.aiCloses.push(args.sessionId);
         this.aiChannels.delete(args.sessionId);
         return null;
+      case "ai_checkpoint_create":
+        if (this.checkpointError) throw new Error(this.checkpointError);
+        return this.checkpoints.shift() ?? null;
+      case "ai_checkpoint_restore":
+        this.restores.push(args.id);
+        return null;
+      case "ai_checkpoint_changes":
+        return structuredClone(this.changedFiles);
+      case "ai_checkpoint_diff":
+        return this.diffText;
       case "ai_chat_list":
         return [...this.chats.values()]
           .map(({ chat }) => chat)

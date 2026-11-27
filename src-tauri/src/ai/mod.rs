@@ -3,6 +3,7 @@
 //! Events stream to the requesting webview through a Tauri `Channel`.
 
 pub(crate) mod chats;
+pub(crate) mod checkpoints;
 mod claude;
 mod codex;
 mod ollama;
@@ -752,6 +753,31 @@ pub async fn ai_abort(sessions: State<'_, AiSessions>, session_id: String) -> Re
 pub async fn ai_close(sessions: State<'_, AiSessions>, session_id: String) -> Result<(), String> {
     sessions.close(&session_id);
     Ok(())
+}
+
+/// Runs `f` in a blocking thread with the data folder `{app_data}/{area}/{folder-key}`
+/// of the open notes folder, and the notes folder.
+pub(crate) async fn with_folder_data<T: Send + 'static>(
+    app_state: &AppState,
+    area: &'static str,
+    f: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let folder = app_state
+        .app_config
+        .read()
+        .expect("app_config read lock")
+        .notes_folder
+        .clone()
+        .ok_or("Open a notes folder to use the AI chat.")?;
+    let data = app_state.app_data_dir.join(area);
+    tauri::async_runtime::spawn_blocking(move || {
+        f(
+            &data.join(crate::storage::folder_key_of(&folder)),
+            std::path::Path::new(&folder),
+        )
+    })
+    .await
+    .map_err(|e| format!("The AI chat storage failed: {e}"))?
 }
 
 /// Stops the AI tools of a closed window.

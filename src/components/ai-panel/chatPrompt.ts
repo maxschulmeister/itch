@@ -35,6 +35,12 @@ export function messageText(message: Pick<ThreadMessage, "content">): string {
     .join("\n\n");
 }
 
+/** The checkpoint of the notes folder before an answer, if it has one. */
+export function messageCheckpoint(message: Pick<ThreadMessage, "metadata">): string | null {
+  const checkpoint = message.metadata.custom?.checkpoint;
+  return typeof checkpoint === "string" ? checkpoint : null;
+}
+
 export interface ChatTurn {
   role: "user" | "assistant";
   text: string;

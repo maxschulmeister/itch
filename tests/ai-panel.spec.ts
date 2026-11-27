@@ -182,6 +182,98 @@ test("Insert puts the answer at the cursor of the note", async ({ page, native }
   await expect(page.locator(".ProseMirror")).toContainText("Added line.");
 });
 
+const A = "a".repeat(40);
+const B = "b".repeat(40);
+
+test("each turn saves the open note, then a checkpoint, then sends the prompt", async ({ page, native }) => {
+  await openLibrary(page, native);
+  native.checkpoints = [A];
+  const panel = await openPanel(page);
+  await page.locator(".ProseMirror").getByText("Ship the panel.").click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" Soon.");
+  native.aiReplies.push(answer("Ok."));
+  await panel.getByRole("combobox", { name: "Message" }).fill("Check");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Ok.")).toBeVisible();
+
+  const save = native.calls.lastIndexOf("save_note");
+  const checkpoint = native.calls.indexOf("ai_checkpoint_create");
+  expect(save).toBeGreaterThanOrEqual(0);
+  expect(save).toBeLessThan(checkpoint);
+  expect(checkpoint).toBeLessThan(native.calls.indexOf("ai_prompt"));
+  expect(native.notes.plan).toContain("Soon.");
+});
+
+test("Restore asks first, saves a checkpoint for Undo, and Undo restores it", async ({ page, native }) => {
+  await openLibrary(page, native);
+  native.checkpoints = [A, B];
+  native.changedFiles = [
+    { path: "plan.md", status: "modified", added: 1, removed: 1 },
+    { path: "new.md", status: "added", added: 2, removed: 0 },
+  ];
+  const panel = await openPanel(page);
+  native.aiReplies.push(answer("Edited the plan."));
+  await panel.getByRole("combobox", { name: "Message" }).fill("Edit");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Edited the plan.")).toBeVisible();
+  const reads = native.count("read_note");
+
+  await panel.getByRole("button", { name: "Restore the files from before this answer" }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText("2 files change, and 1 new file is deleted");
+  await dialog.getByRole("button", { name: "Restore" }).click();
+
+  await expect.poll(() => native.restores).toEqual([A]);
+  await expect.poll(() => native.count("read_note")).toBeGreaterThan(reads);
+  await page.getByRole("button", { name: "Undo" }).click();
+  await expect.poll(() => native.restores).toEqual([A, B]);
+});
+
+test("a failed checkpoint shows an error, and the turn runs without Restore", async ({ page, native }) => {
+  await openLibrary(page, native);
+  native.checkpointError = "disk full";
+  const panel = await openPanel(page);
+  native.aiReplies.push(answer("Still here."));
+  await panel.getByRole("combobox", { name: "Message" }).fill("Hi");
+  await page.keyboard.press("Enter");
+
+  await expect(panel.getByText("Still here.")).toBeVisible();
+  await expect(page.getByText(/Could not save a checkpoint/)).toBeVisible();
+  await expect(panel.getByRole("button", { name: /Restore the files/ })).toHaveCount(0);
+});
+
+test("the changed files since the chat started show with their diff", async ({ page, native }) => {
+  await openLibrary(page, native);
+  native.checkpoints = [A];
+  native.changedFiles = [{ path: "plan.md", status: "modified", added: 1, removed: 1 }];
+  native.diffText = "diff --git a/plan.md b/plan.md\n--- a/plan.md\n+++ b/plan.md\n@@ -1 +1 @@\n-Ship the panel.\n+Ship it now.\n";
+  const panel = await openPanel(page);
+  native.aiReplies.push(answer("Done."));
+  await panel.getByRole("combobox", { name: "Message" }).fill("Edit");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Done.")).toBeVisible();
+
+  await panel.getByRole("button", { name: "1 file changed since this chat started" }).click();
+  await panel.getByRole("button", { name: /plan\.md/ }).click();
+
+  await expect(panel.getByText("+Ship it now.")).toBeVisible();
+  await expect(panel.getByText("-Ship the panel.")).toBeVisible();
+  await expect(panel.getByText("+++ b/plan.md")).toHaveCount(0);
+});
+
+test("without checkpoints there is no restore and no changed files", async ({ page, native }) => {
+  await openLibrary(page, native);
+  const panel = await openPanel(page);
+  native.aiReplies.push(answer("Plain."));
+  await panel.getByRole("combobox", { name: "Message" }).fill("Hi");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Plain.")).toBeVisible();
+
+  await expect(panel.getByRole("button", { name: /Restore the files/ })).toHaveCount(0);
+  await expect(panel.getByText(/since this chat started/)).toHaveCount(0);
+});
+
 test("stored chats are listed after a reload and open with their messages", async ({ page, native }) => {
   await openLibrary(page, native);
   let panel = await openPanel(page);

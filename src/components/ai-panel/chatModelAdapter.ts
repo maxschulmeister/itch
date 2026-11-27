@@ -76,10 +76,16 @@ function eventQueue() {
 export function createChatAdapter({
   getSettings,
   readContext,
+  beforeTurn,
 }: {
   /** Resolves when the AI settings are loaded. */
   getSettings: () => Promise<ChatRunSettings>;
   readContext: () => Promise<ChatContext>;
+  /**
+   * Runs right before the prompt goes to the tool. Returns the checkpoint
+   * of the notes folder, or null without checkpoints.
+   */
+  beforeTurn?: () => Promise<string | null>;
 }): ChatAdapter {
   const sessions = new Map<string, Session>();
 
@@ -115,6 +121,14 @@ export function createChatAdapter({
       const ids = messages.map((message) => message.id);
       const continues = continuesSession(sessions.get(threadId), provider, ids);
       if (!continues) close(threadId);
+
+      // Save the open note and a checkpoint before the context is read: the
+      // save can rename the note.
+      const checkpoint = (await beforeTurn?.()) ?? null;
+      if (abortSignal.aborted) return;
+      const metadata = checkpoint ? { custom: { checkpoint } } : undefined;
+      // The answer gets its checkpoint at once, also when it ends early.
+      if (metadata) yield { metadata, content: [] };
 
       const last = messages[messages.length - 1];
       const instruction = buildChatPrompt({
@@ -163,6 +177,7 @@ export function createChatAdapter({
       // A part only once it has text: an empty last part would end the
       // streaming state of the part before it.
       const result = (): ChatModelRunResult => ({
+        metadata,
         content: [
           ...(reasoning ? [{ type: "reasoning" as const, text: reasoning }] : []),
           ...(text ? [{ type: "text" as const, text }] : []),

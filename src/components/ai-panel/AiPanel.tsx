@@ -11,6 +11,8 @@ import {
   useRemoteThreadListRuntime,
 } from "@assistant-ui/react";
 import { cn } from "../../lib/utils";
+import { useNotesActions } from "../../context/NotesContext";
+import { createCheckpoint } from "../../services/checkpoints";
 import { ArrowLeftIcon, ListIcon, PlusIcon, TrashIcon, XIcon } from "../icons";
 import { createChatAdapter } from "./chatModelAdapter";
 import { createChatListAdapter } from "./chatThreadList";
@@ -20,6 +22,7 @@ import { PanelResizeHandle } from "./PanelResizeHandle";
 import { PanelContext, SelectionLabelContext } from "./panelContext";
 import { useChatContext, type PanelNote } from "./useChatContext";
 import { useChatModel } from "./useChatModel";
+import { useFileRestore } from "./useFileRestore";
 
 export interface AiPanelProps {
   /** The editor of the open note. Null without an open note. */
@@ -94,13 +97,23 @@ function ChatPanel({
     if (chatModel.ready) settingsLoaded.resolve();
   }, [chatModel.ready, settingsLoaded]);
   const { read } = context;
+  const { savePendingEdits } = useNotesActions();
+  // Before each turn: save the open note, then a checkpoint of the folder.
+  const beforeTurn = useCallback(async () => {
+    await savePendingEdits();
+    return createCheckpoint().catch((error) => {
+      toast.error(`Could not save a checkpoint: ${error}`);
+      return null;
+    });
+  }, [savePendingEdits]);
   const adapter = useMemo(
     () =>
       createChatAdapter({
         getSettings: () => settingsLoaded.promise.then(() => settingsRef.current),
         readContext: read,
+        beforeTurn,
       }),
-    [read, settingsLoaded],
+    [read, settingsLoaded, beforeTurn],
   );
   useEffect(() => () => adapter.closeAll(), [adapter]);
 
@@ -111,13 +124,19 @@ function ChatPanel({
   const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
   const runtime = useRemoteThreadListRuntime({ runtimeHook, adapter: listAdapter });
 
-  const value = useMemo(() => ({ editor, chatModel, context }), [editor, chatModel, context]);
+  const isRunning = useCallback(() => runtime.thread.getState().isRunning, [runtime]);
+  const { restore, dialog: restoreDialog } = useFileRestore(activeNote?.id ?? null, isRunning);
+  const value = useMemo(
+    () => ({ editor, chatModel, context, restore }),
+    [editor, chatModel, context, restore],
+  );
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <PanelContext.Provider value={value}>
         <SelectionLabelContext.Provider value={selectionLabel}>
           <PanelBody onClose={onClose} />
+          {restoreDialog}
         </SelectionLabelContext.Provider>
       </PanelContext.Provider>
     </AssistantRuntimeProvider>

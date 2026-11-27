@@ -1,6 +1,7 @@
 import { createContext, useContext } from "react";
 import type { Editor as TiptapEditor } from "@tiptap/react";
 import type { ChatContextState } from "./useChatContext";
+import type { FileRestore } from "./useFileRestore";
 import type { ChatModel } from "./useChatModel";
 
 export interface PanelContextValue {
@@ -8,6 +9,7 @@ export interface PanelContextValue {
   editor: TiptapEditor | null;
   chatModel: ChatModel;
   context: ChatContextState;
+  restore: FileRestore;
 }
 
 export const PanelContext = createContext<PanelContextValue | null>(null);

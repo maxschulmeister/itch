@@ -194,6 +194,31 @@ describe("chat model adapter", () => {
     expect((await drain(second)).slice(-1)[0]?.content).toEqual([{ type: "text", text: "Done" }]);
   });
 
+  it("saves a checkpoint before the prompt and puts it on the answer", async () => {
+    const order: string[] = [];
+    ai.promptAi.mockImplementationOnce((_p: string, sessionId: string, request: AiPromptRequest, onEvent: (e: AiEvent) => void) => {
+      order.push("prompt");
+      ai.prompts.push({ sessionId, request });
+      onEvent({ type: "done", text: "Hi", aborted: false });
+      return Promise.resolve();
+    });
+    const chat = createChatAdapter({
+      getSettings: () => Promise.resolve({ provider: "pi", model: "", thinking: "" }),
+      readContext: () => {
+        order.push("context");
+        return Promise.resolve({ notes: [] });
+      },
+      beforeTurn: () => {
+        order.push("checkpoint");
+        return Promise.resolve("c0ffee");
+      },
+    });
+    const results = await run(chat, options([message("u1", "user", "Hi")], "a1"));
+    expect(order).toEqual(["checkpoint", "context", "prompt"]);
+    expect(results[0]).toEqual({ metadata: { custom: { checkpoint: "c0ffee" } }, content: [] });
+    expect(results.every((r) => r.metadata?.custom?.checkpoint === "c0ffee")).toBe(true);
+  });
+
   it("asks for an AI tool when none is installed", async () => {
     const chat = createChatAdapter({
       getSettings: () => Promise.resolve({ provider: null, model: "", thinking: "" }),

@@ -18,6 +18,7 @@ import { openExternalLink } from "../../lib/url";
 import { useNotesData } from "../../context/NotesContext";
 import { AI_PROVIDERS, providerName, thinkingLabel } from "../../services/inlineAi";
 import {
+  ArrowBackUpIcon,
   ArrowDownIcon,
   ArrowDownToLineIcon,
   ArrowUpIcon,
@@ -33,7 +34,8 @@ import {
 } from "../icons";
 import { AiModelOptions, AiThinkingOptions, modelLabel } from "../ai/AiModelOptions";
 import { applyMarkdown } from "../editor/AiAssist";
-import { messageText } from "./chatPrompt";
+import { ChangedFiles } from "./ChangedFiles";
+import { messageCheckpoint, messageText } from "./chatPrompt";
 import { SelectionLabelContext, usePanel } from "./panelContext";
 import { PanelIconButton } from "./PanelIconButton";
 
@@ -59,6 +61,7 @@ export function ChatThread() {
               <ArrowDownIcon className="w-4 h-4" />
             </PanelIconButton>
           </ThreadPrimitive.ScrollToBottom>
+          <ChangedFiles />
           <Composer />
         </ThreadPrimitive.ViewportFooter>
       </ThreadPrimitive.Viewport>
@@ -189,10 +192,12 @@ function AssistantMessage() {
 }
 
 function AssistantActions() {
-  const { editor, context } = usePanel();
+  const { editor, context, restore } = usePanel();
   const actionBarClass = useActionBarClass();
   const text = useAuiState((s) => messageText(s.message));
+  const checkpoint = useAuiState((s) => messageCheckpoint(s.message));
   const [copied, setCopied] = useState(false);
+  const running = useAuiState((s) => s.thread.isRunning);
   const apply = (replace: boolean) => {
     if (!editor || editor.isDestroyed || !editor.isEditable || !text.trim()) return;
     const { from, to } = editor.state.selection;
@@ -225,6 +230,15 @@ function AssistantActions() {
       >
         <ReplaceIcon className="w-3.5 h-3.5" />
       </PanelIconButton>
+      {checkpoint && (
+        <PanelIconButton
+          label="Restore the files from before this answer"
+          disabled={running || restore.restoring}
+          onClick={() => restore.request(checkpoint)}
+        >
+          <ArrowBackUpIcon className="w-3.5 h-3.5" />
+        </PanelIconButton>
+      )}
       <ActionBarPrimitive.Reload asChild>
         <PanelIconButton label="Try again">
           <RefreshCwIcon className="w-3.5 h-3.5" />
