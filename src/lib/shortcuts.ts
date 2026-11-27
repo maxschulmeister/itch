@@ -17,6 +17,7 @@ export const shortcutCategories: ShortcutCategory[] = [
       { keys: [mod, "P"], description: "Command palette" },
       { keys: [mod, shift, "F"], description: "Search notes" },
       { keys: [mod, "\\"], description: "Toggle sidebar" },
+      { keys: [mod, shift, "J"], description: "Toggle AI chat" },
       { keys: [mod, ","], description: "Settings" },
       { keys: [mod, "/"], description: "Keyboard shortcuts" },
       { keys: [mod, "O"], description: "Open file" },

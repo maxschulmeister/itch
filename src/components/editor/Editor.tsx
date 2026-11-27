@@ -34,7 +34,6 @@ import {
 } from "@tiptap/pm/state";
 import tippy, { type Instance as TippyInstance } from "tippy.js";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { join } from "@tauri-apps/api/path";
 import { toast } from "sonner";
@@ -42,25 +41,9 @@ import type { EditorDialect, MarkdownCodec } from "../../connections/types";
 import { merge3 } from "../../connections/merge";
 import { CONFLICT_MESSAGE } from "../../connections/editorMarkdown";
 import { replaceDocumentKeepingSelection } from "./replaceDocument";
-import { mod, alt, shift, isMac, isWindows } from "../../lib/platform";
+import { mod, alt, shift, isMac, isWindows, shortcut } from "../../lib/platform";
+import { normalizeUrl, openExternalLink } from "../../lib/url";
 
-// Prepend https:// if no protocol is present
-function normalizeUrl(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed) return trimmed;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
-}
-
-// Validate URL scheme for safe opening
-function isAllowedUrlScheme(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return ["http:", "https:", "mailto:"].includes(parsed.protocol);
-  } catch {
-    return false;
-  }
-}
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Menu, MenuItem, PredefinedMenuItem } from "@tauri-apps/api/menu";
 import { useOptionalNotes } from "../../context/NotesContext";
@@ -256,6 +239,7 @@ interface FormatBarProps {
   onAddBlockMath: () => void;
   onAddImage: () => void;
   onAskAi: () => void;
+  askAiShortcut: string;
 }
 
 // FormatBar must re-render with parent to reflect editor.isActive() state changes
@@ -266,6 +250,7 @@ function FormatBar({
   onAddBlockMath,
   onAddImage,
   onAskAi,
+  askAiShortcut,
 }: FormatBarProps) {
   const [tableMenuOpen, setTableMenuOpen] = useState(false);
 
@@ -275,7 +260,7 @@ function FormatBar({
     <div className="flex items-center gap-1 px-3 pb-2 border-b border-border overflow-x-auto scrollbar-none">
       <ToolbarButton
         onClick={onAskAi}
-        title={`Ask AI (${mod}${isMac ? "" : "+"}J)`}
+        title={`Ask AI (${askAiShortcut})`}
         className="w-auto gap-1.5 px-2"
       >
         <SparklesIcon className="w-4 h-4 stroke-[1.5]" />
@@ -491,6 +476,8 @@ interface EditorProps {
   onSaveToFolder?: () => void;
   saveToFolderDisabled?: boolean;
   onOpenSettings?: () => void;
+  /** Opens the AI chat panel from the top bar. Default: the inline AI menu. */
+  onAskAi?: () => void;
 }
 
 /**
@@ -555,6 +542,7 @@ export function Editor({
   onSaveToFolder,
   saveToFolderDisabled,
   onOpenSettings,
+  onAskAi,
 }: EditorProps) {
   // Always call the hook (rules of hooks), but it returns null outside NotesProvider
   const notesCtx = useOptionalNotes();
@@ -1540,16 +1528,8 @@ export function Editor({
           return;
         }
         if ((e.metaKey || e.ctrlKey) && link.href) {
-          // Use raw href attribute and normalize to handle protocol-less URLs
-          const rawHref = link.getAttribute("href") ?? "";
-          const normalizedHref = normalizeUrl(rawHref);
-          if (isAllowedUrlScheme(normalizedHref)) {
-            openUrl(normalizedHref).catch((error) =>
-              console.error("Failed to open link:", error),
-            );
-          } else {
-            toast.error("Cannot open links with this URL scheme");
-          }
+          // Use the raw href attribute to handle protocol-less URLs
+          openExternalLink(link.getAttribute("href") ?? "");
         }
       }
     };
@@ -2681,7 +2661,8 @@ export function Editor({
           onAddLink={handleAddLink}
           onAddBlockMath={handleAddBlockMath}
           onAddImage={handleAddImage}
-          onAskAi={openAiPopover}
+          onAskAi={onAskAi ?? openAiPopover}
+          askAiShortcut={onAskAi ? shortcut(mod, shift, "J") : shortcut(mod, "J")}
         />
       </div>
 

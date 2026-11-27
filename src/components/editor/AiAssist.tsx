@@ -145,20 +145,25 @@ function serialize(editor: TiptapEditor, doc: PMNode): string {
   return manager.serialize(doc.toJSON()).replace(/&nbsp;|&#160;/g, " ");
 }
 
+/** The markdown of the whole document, with unsaved edits. */
+export function documentMarkdown(editor: TiptapEditor): string {
+  return serialize(editor, editor.state.doc);
+}
+
+/** The markdown of the range `from`–`to`. */
+export function selectionMarkdown(editor: TiptapEditor, { from, to }: Range): string {
+  const { state, schema } = editor;
+  const content = state.doc.slice(from, to).content;
+  const block = content.firstChild?.isInline
+    ? schema.nodes.paragraph.create(null, content)
+    : null;
+  return serialize(editor, schema.topNodeType.create(null, block ?? content)).trim();
+}
+
 /** Document markdown split at the selection (or cursor), plus the selection. */
 function buildContext(editor: TiptapEditor, { from, to }: Range): AiContext {
-  const { state, schema } = editor;
-  let selection: string | null = null;
-  if (from !== to) {
-    const content = state.doc.slice(from, to).content;
-    const block = content.firstChild?.isInline
-      ? schema.nodes.paragraph.create(null, content)
-      : null;
-    selection = serialize(
-      editor,
-      schema.topNodeType.create(null, block ?? content),
-    ).trim();
-  }
+  const { state } = editor;
+  const selection = from !== to ? selectionMarkdown(editor, { from, to }) : null;
 
   try {
     // Mark the range in a copy of the document. The transaction is never
@@ -175,7 +180,7 @@ function buildContext(editor: TiptapEditor, { from, to }: Range): AiContext {
   } catch (error) {
     console.warn("Failed to mark the AI range:", error);
   }
-  return { before: serialize(editor, state.doc), after: "", selection };
+  return { before: documentMarkdown(editor), after: "", selection };
 }
 
 function parseMarkdown(editor: TiptapEditor, markdown: string): Fragment {
@@ -221,7 +226,7 @@ function inlineParagraph(
 }
 
 /** Inserts the markdown as editor nodes in one transaction (one undo step). */
-function applyMarkdown(
+export function applyMarkdown(
   editor: TiptapEditor,
   range: Range,
   markdown: string,

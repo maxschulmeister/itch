@@ -1,4 +1,10 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { getSettings } from "./notes";
+import type { Settings } from "../types/note";
+
+/** The message when no AI tool is installed. */
+export const NO_AI_TOOL =
+  "No AI tool found. Install pi, Claude Code, Codex, OpenCode or Ollama.";
 
 /** An AI tool that can run the inline AI menu. */
 export type AiProvider = "pi" | "claude" | "codex" | "opencode" | "ollama";
@@ -22,6 +28,23 @@ export function listAiProviders(): Promise<AiProvider[]> {
 }
 
 /**
+ * The AI settings and the installed tools. A failed read gives empty
+ * settings or no tools, with a console error.
+ */
+export function loadAiSetup(): Promise<[Settings, AiProvider[]]> {
+  return Promise.all([
+    getSettings().catch((err) => {
+      console.error("Failed to load the AI settings:", err);
+      return {} as Settings;
+    }),
+    listAiProviders().catch((err) => {
+      console.error("Failed to find the AI tools:", err);
+      return [] as AiProvider[];
+    }),
+  ]);
+}
+
+/**
  * The AI tool of the inline AI menu: the tool from the settings when it is
  * installed, else the first installed tool. Null when no tool is installed.
  */
@@ -35,12 +58,17 @@ export function resolveProvider(
 /** Document context for the first prompt of a conversation. */
 export interface AiPromptRequest {
   instruction: string;
-  /** Document markdown before the selection or cursor. */
-  before: string;
-  /** Document markdown after the selection or cursor. */
-  after: string;
-  /** Selected text as markdown, or null in cursor mode. */
-  selection: string | null;
+  /** Document markdown before the selection or cursor (inline AI). */
+  before?: string;
+  /** Document markdown after the selection or cursor (inline AI). */
+  after?: string;
+  /** Selected text as markdown, or null in cursor mode (inline AI). */
+  selection?: string | null;
+  /**
+   * "chat" for the chat panel: `instruction` is sent as written. It applies
+   * when the session starts. Default: "inline".
+   */
+  kind?: "inline" | "chat";
   /** Thinking level for this prompt. Omit to keep the current level. */
   thinking?: string;
   /** Model id (`AiModel.id`). Omit to keep the current model. */

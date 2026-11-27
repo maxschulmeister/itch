@@ -9,6 +9,8 @@ import { Sidebar } from "./components/layout/Sidebar";
 import { SidebarResizeHandle } from "./components/layout/SidebarResizeHandle";
 import { SIDEBAR_DEFAULT_PX } from "./lib/sidebar";
 import { Editor } from "./components/editor/Editor";
+import { AiPanel } from "./components/ai-panel/AiPanel";
+import { restoreAiPanelWidth } from "./components/ai-panel/PanelResizeHandle";
 import type { Editor as TiptapEditor } from "@tiptap/react";
 import { StartScreen } from "./components/layout/StartScreen";
 import { CommandPalette } from "./components/command-palette/CommandPalette";
@@ -21,6 +23,8 @@ import { listen } from "@tauri-apps/api/event";
 import * as filesService from "./services/files";
 import { openSettingsWindow } from "./services/settings";
 import { isMac, isWindows } from "./lib/platform";
+
+const AI_PANEL_OPEN_KEY = "itch.aiPanel.open";
 
 // Detect the window mode from URL search params
 function getWindowMode(): {
@@ -67,6 +71,47 @@ function AppContent() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const editorRef = useRef<TiptapEditor | null>(null);
+  const [editor, setEditor] = useState<TiptapEditor | null>(null);
+  const [aiPanelOpen, setAiPanelOpen] = useState(() => {
+    restoreAiPanelWidth();
+    return localStorage.getItem(AI_PANEL_OPEN_KEY) === "true";
+  });
+  // The panel mounts when it first opens, then stays mounted while hidden,
+  // so a running answer continues.
+  const [aiPanelMounted, setAiPanelMounted] = useState(aiPanelOpen);
+  const aiPanelOpenRef = useRef(aiPanelOpen);
+  aiPanelOpenRef.current = aiPanelOpen;
+  const focusModeRef = useRef(focusMode);
+  focusModeRef.current = focusMode;
+  // The note that the AI chat sees: the open note, not a connection document.
+  const activeNoteId = activeConnectionDocument ? undefined : currentNote?.id;
+  const activeNoteTitle = currentNote?.title ?? "";
+  const activeNote = useMemo(
+    () => (activeNoteId ? { id: activeNoteId, title: activeNoteTitle } : null),
+    [activeNoteId, activeNoteTitle],
+  );
+
+  const handleEditorReady = useCallback((instance: TiptapEditor | null) => {
+    editorRef.current = instance;
+    setEditor(instance);
+  }, []);
+
+  const toggleAiPanel = useCallback(() => {
+    // Focus mode hides the panel: a toggle there would show no change.
+    if (focusModeRef.current) return;
+    const open = !aiPanelOpenRef.current;
+    localStorage.setItem(AI_PANEL_OPEN_KEY, String(open));
+    setAiPanelOpen(open);
+    if (open) {
+      setAiPanelMounted(true);
+      // After the panel shows: focus its message field.
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLElement>("[data-ai-panel] textarea")?.focus(),
+      );
+    } else {
+      editorRef.current?.commands.focus();
+    }
+  }, []);
 
   const toggleSidebar = useCallback(() => {
     setSidebarVisible((prev) => !prev);
@@ -137,9 +182,21 @@ function AppContent() {
         return;
       }
 
+      // Cmd+Shift+J - Toggle the AI chat
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "j"
+      ) {
+        e.preventDefault();
+        toggleAiPanel();
+        return;
+      }
+
       // Trap Tab/Shift+Tab in notes view only - prevent focus navigation
-      // TipTap handles indentation internally before event bubbles up
-      if (e.key === "Tab") {
+      // TipTap handles indentation internally before event bubbles up.
+      // The AI chat keeps normal Tab navigation.
+      if (e.key === "Tab" && !target.closest("[data-ai-panel]")) {
         e.preventDefault();
         return;
       }
@@ -198,6 +255,16 @@ function AppContent() {
         return;
       }
 
+      // Cmd+R - Reload current note (pull external changes)
+      if ((e.metaKey || e.ctrlKey) && e.key === "r") {
+        e.preventDefault();
+        reloadCurrentNote();
+        return;
+      }
+
+      // The AI chat handles its other keys itself.
+      if (target.closest("[data-ai-panel]")) return;
+
       // Delete current note (note list focused, or editor on empty note)
       if (
         selectedNoteId &&
@@ -223,13 +290,6 @@ function AppContent() {
       ) {
         e.preventDefault();
         duplicateNote(selectedNoteId);
-        return;
-      }
-
-      // Cmd+R - Reload current note (pull external changes)
-      if ((e.metaKey || e.ctrlKey) && e.key === "r") {
-        e.preventDefault();
-        reloadCurrentNote();
         return;
       }
 
@@ -292,7 +352,8 @@ function AppContent() {
       const isInput =
         target.tagName === "INPUT" || target.tagName === "TEXTAREA";
       const isInNoteList = target.closest("[data-note-list]");
-      if (!isInEditor && !isInput && !isInNoteList) {
+      const isInChatAnswer = target.closest(".ai-chat-markdown");
+      if (!isInEditor && !isInput && !isInNoteList && !isInChatAnswer) {
         e.preventDefault();
       }
     };
@@ -313,6 +374,7 @@ function AppContent() {
     selectNote,
     toggleSidebar,
     toggleFocusMode,
+    toggleAiPanel,
     focusMode,
   ]);
 
@@ -354,10 +416,18 @@ function AppContent() {
           onToggleSidebar={toggleSidebar}
           sidebarVisible={sidebarVisible}
           focusMode={focusMode}
-          onEditorReady={(editor) => {
-            editorRef.current = editor;
-          }}
+          onEditorReady={handleEditorReady}
+          onAskAi={toggleAiPanel}
         />
+        {aiPanelMounted && (
+          <AiPanel
+            editor={activeNote ? editor : null}
+            activeNote={activeNote}
+            notesFolder={notesFolder}
+            hidden={!aiPanelOpen || focusMode}
+            onClose={toggleAiPanel}
+          />
+        )}
       </div>
 
       {/* Backdrop for the command palette */}
@@ -381,6 +451,7 @@ function AppContent() {
         focusMode={focusMode}
         onToggleFocusMode={toggleFocusMode}
         editorRef={editorRef}
+        onToggleAiPanel={toggleAiPanel}
       />
     </>
   );

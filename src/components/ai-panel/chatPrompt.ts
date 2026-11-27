@@ -1,0 +1,95 @@
+import type { ThreadMessage } from "@assistant-ui/react";
+import type { AiProvider } from "../../services/inlineAi";
+
+/** Maximum characters of one note in a prompt, like the inline AI. */
+const NOTE_BUDGET_CHARS = 24_000;
+
+/** The CLI session of a chat: its tool, and the message ids it has seen. */
+export interface ChatSession {
+  provider: AiProvider;
+  seen: string[];
+}
+
+/**
+ * True when the new message list continues what the session has seen: then
+ * only the new message goes to the tool. After a retry, an edit or a branch
+ * switch, the tool must start again with the transcript of the branch.
+ */
+export function continuesSession(
+  session: ChatSession | undefined,
+  provider: AiProvider,
+  messageIds: string[],
+): boolean {
+  if (!session || session.provider !== provider) return false;
+  const earlier = messageIds.slice(0, -1);
+  return (
+    earlier.length === session.seen.length &&
+    earlier.every((id, index) => id === session.seen[index])
+  );
+}
+
+/** The text parts of a message, without reasoning. */
+export function messageText(message: Pick<ThreadMessage, "content">): string {
+  return message.content
+    .flatMap((part) => (part.type === "text" ? [part.text] : []))
+    .join("\n\n");
+}
+
+export interface ChatTurn {
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface ChatNote {
+  title: string;
+  path: string;
+  content: string;
+}
+
+export interface ChatPromptInput {
+  /** Earlier messages that the tool has not seen. */
+  history: ChatTurn[];
+  message: string;
+  notes: ChatNote[];
+  selection?: { title: string; text: string };
+}
+
+function attribute(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+}
+
+function shorten(text: string): string {
+  return text.length > NOTE_BUDGET_CHARS
+    ? `${text.slice(0, NOTE_BUDGET_CHARS)}\n[…]`
+    : text;
+}
+
+/** The prompt text of one chat turn: transcript, context, then the message. */
+export function buildChatPrompt({
+  history,
+  message,
+  notes,
+  selection,
+}: ChatPromptInput): string {
+  const parts: string[] = [];
+  if (history.length > 0) {
+    const turns = history.map(
+      ({ role, text }) => `<${role}>\n${text}\n</${role}>`,
+    );
+    parts.push(
+      `Earlier messages of this chat:\n<transcript>\n${turns.join("\n")}\n</transcript>`,
+    );
+  }
+  for (const note of notes) {
+    parts.push(
+      `<note title="${attribute(note.title)}" path="${attribute(note.path)}">\n${shorten(note.content)}\n</note>`,
+    );
+  }
+  if (selection) {
+    parts.push(
+      `<selection note="${attribute(selection.title)}">\n${shorten(selection.text)}\n</selection>`,
+    );
+  }
+  parts.push(message);
+  return parts.join("\n\n");
+}

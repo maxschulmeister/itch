@@ -1,0 +1,219 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Editor as TiptapEditor } from "@tiptap/react";
+import { toast } from "sonner";
+import {
+  AssistantRuntimeProvider,
+  ThreadListItemPrimitive,
+  ThreadListPrimitive,
+  useAuiEvent,
+  useAuiState,
+  useLocalRuntime,
+  useRemoteThreadListRuntime,
+} from "@assistant-ui/react";
+import { cn } from "../../lib/utils";
+import { ArrowLeftIcon, ListIcon, PlusIcon, TrashIcon, XIcon } from "../icons";
+import { createChatAdapter } from "./chatModelAdapter";
+import { createChatListAdapter } from "./chatThreadList";
+import { ChatThread } from "./ChatThread";
+import { PanelIconButton } from "./PanelIconButton";
+import { PanelResizeHandle } from "./PanelResizeHandle";
+import { PanelContext, SelectionLabelContext } from "./panelContext";
+import { useChatContext, type PanelNote } from "./useChatContext";
+import { useChatModel } from "./useChatModel";
+
+export interface AiPanelProps {
+  /** The editor of the open note. Null without an open note. */
+  editor: TiptapEditor | null;
+  activeNote: PanelNote | null;
+  notesFolder: string | null;
+  /** The panel stays mounted while hidden, so a running answer continues. */
+  hidden: boolean;
+  onClose: () => void;
+}
+
+/** The AI chat panel on the right side of the editor. */
+export const AiPanel = memo(function AiPanel({
+  editor,
+  activeNote,
+  notesFolder,
+  hidden,
+  onClose,
+}: AiPanelProps) {
+  return (
+    <aside
+      data-ai-panel
+      aria-label="AI chat"
+      className={cn(
+        "relative h-full shrink-0 flex-col bg-bg border-l border-border",
+        hidden ? "hidden" : "flex",
+      )}
+      style={{ width: "var(--ai-panel-width)" }}
+    >
+      <PanelResizeHandle />
+      {notesFolder ? (
+        <ChatPanel
+          key={notesFolder}
+          folder={notesFolder}
+          editor={editor}
+          activeNote={activeNote}
+          onClose={onClose}
+        />
+      ) : (
+        <>
+          <PanelHeader onClose={onClose} />
+          <p className="p-4 text-sm text-text-muted">Open a notes folder to use chats.</p>
+        </>
+      )}
+    </aside>
+  );
+});
+
+function ChatPanel({
+  folder,
+  editor,
+  activeNote,
+  onClose,
+}: {
+  folder: string;
+  editor: TiptapEditor | null;
+  activeNote: PanelNote | null;
+  onClose: () => void;
+}) {
+  const chatModel = useChatModel();
+  const [context, selectionLabel] = useChatContext(editor, activeNote);
+
+  // The adapter runs outside React: it reads the newest choice from a ref,
+  // after the settings are loaded.
+  const settingsRef = useRef(chatModel);
+  settingsRef.current = chatModel;
+  const [settingsLoaded] = useState(() => {
+    let resolve!: () => void;
+    return { promise: new Promise<void>((r) => (resolve = r)), resolve };
+  });
+  useEffect(() => {
+    if (chatModel.ready) settingsLoaded.resolve();
+  }, [chatModel.ready, settingsLoaded]);
+  const { read } = context;
+  const adapter = useMemo(
+    () =>
+      createChatAdapter({
+        getSettings: () => settingsLoaded.promise.then(() => settingsRef.current),
+        readContext: read,
+      }),
+    [read, settingsLoaded],
+  );
+  useEffect(() => () => adapter.closeAll(), [adapter]);
+
+  const listAdapter = useMemo(
+    () => createChatListAdapter(folder, adapter.close),
+    [folder, adapter],
+  );
+  const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
+  const runtime = useRemoteThreadListRuntime({ runtimeHook, adapter: listAdapter });
+
+  const value = useMemo(() => ({ editor, chatModel, context }), [editor, chatModel, context]);
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <PanelContext.Provider value={value}>
+        <SelectionLabelContext.Provider value={selectionLabel}>
+          <PanelBody onClose={onClose} />
+        </SelectionLabelContext.Provider>
+      </PanelContext.Provider>
+    </AssistantRuntimeProvider>
+  );
+}
+
+function PanelHeader({
+  title,
+  onClose,
+  children,
+}: {
+  title?: string;
+  onClose: () => void;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div data-tauri-drag-region className="h-11 shrink-0 flex items-center gap-1 px-2 border-b border-border">
+      {children}
+      <h2 className="flex-1 min-w-0 truncate px-1 text-sm font-medium text-text">
+        {title ?? "AI chat"}
+      </h2>
+      <PanelIconButton label="Close AI chat" onClick={onClose}>
+        <XIcon className="w-4 h-4" />
+      </PanelIconButton>
+    </div>
+  );
+}
+
+/** Memoized: the selection label changes often and only the badges show it. */
+const PanelBody = memo(function PanelBody({ onClose }: { onClose: () => void }) {
+  const [showHistory, setShowHistory] = useState(false);
+  const title = useAuiState((s) => s.threadListItem.title);
+  useAuiEvent("thread.historyWriteError", () => toast.error("Could not save the chat."));
+
+  return (
+    <>
+      <PanelHeader
+        title={showHistory ? "Chats" : title || "New chat"}
+        onClose={onClose}
+      >
+        <PanelIconButton
+          label={showHistory ? "Back to the chat" : "Show chats"}
+          onClick={() => setShowHistory((show) => !show)}
+        >
+          {showHistory ? (
+            <ArrowLeftIcon className="w-4 h-4" />
+          ) : (
+            <ListIcon className="w-4 h-4" />
+          )}
+        </PanelIconButton>
+        <ThreadListPrimitive.New asChild onClick={() => setShowHistory(false)}>
+          <PanelIconButton label="New chat">
+            <PlusIcon className="w-4 h-4" />
+          </PanelIconButton>
+        </ThreadListPrimitive.New>
+      </PanelHeader>
+      {showHistory ? (
+        <ChatHistory onOpen={() => setShowHistory(false)} />
+      ) : (
+        <ChatThread />
+      )}
+    </>
+  );
+});
+
+/** All chats of the notes folder, the chat with the newest message first. */
+function ChatHistory({ onOpen }: { onOpen: () => void }) {
+  const empty = useAuiState((s) => !s.threads.isLoading && s.threads.threadIds.length === 0);
+  if (empty) return <p className="p-4 text-sm text-text-muted">No chats yet.</p>;
+  return (
+    <ThreadListPrimitive.Root className="flex-1 min-h-0 overflow-y-auto p-2 flex flex-col gap-0.5">
+      <ThreadListPrimitive.Items>
+        {() => (
+          <ThreadListItemPrimitive.Root
+            className={cn(
+              "group flex items-center gap-1 rounded-md pr-1 text-sm text-text-muted",
+              "hover:bg-bg-muted hover:text-text data-active:bg-bg-muted data-active:text-text",
+            )}
+          >
+            <ThreadListItemPrimitive.Trigger
+              onClick={onOpen}
+              className="flex-1 min-w-0 truncate text-left px-2 py-1.5 cursor-pointer"
+            >
+              <ThreadListItemPrimitive.Title fallback="New chat" />
+            </ThreadListItemPrimitive.Trigger>
+            <ThreadListItemPrimitive.Delete asChild>
+              <PanelIconButton
+                label="Delete chat"
+                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              >
+                <TrashIcon className="w-3.5 h-3.5" />
+              </PanelIconButton>
+            </ThreadListItemPrimitive.Delete>
+          </ThreadListItemPrimitive.Root>
+        )}
+      </ThreadListPrimitive.Items>
+    </ThreadListPrimitive.Root>
+  );
+}

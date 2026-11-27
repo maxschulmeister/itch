@@ -1,0 +1,76 @@
+import { describe, expect, it } from "vitest";
+import { buildChatPrompt, continuesSession, type ChatTurn } from "./chatPrompt";
+import { chatTitle } from "./chatThreadList";
+
+describe("continuesSession", () => {
+  const session = { provider: "pi" as const, seen: ["u1", "a1"] };
+
+  it("continues when the messages extend what the tool has seen", () => {
+    expect(continuesSession(session, "pi", ["u1", "a1", "u2"])).toBe(true);
+  });
+
+  it("starts again after an edit or a retry", () => {
+    expect(continuesSession(session, "pi", ["u1", "a1-retry", "u2"])).toBe(false);
+    expect(continuesSession(session, "pi", ["u1b"])).toBe(false);
+  });
+
+  it("starts again for another tool or without a session", () => {
+    expect(continuesSession(session, "claude", ["u1", "a1", "u2"])).toBe(false);
+    expect(continuesSession(undefined, "pi", ["u1"])).toBe(false);
+  });
+});
+
+describe("buildChatPrompt", () => {
+  it("sends only the message without context or history", () => {
+    expect(buildChatPrompt({ history: [], message: "Hi", notes: [] })).toBe("Hi");
+  });
+
+  it("puts notes and the selection before the message", () => {
+    const prompt = buildChatPrompt({
+      history: [],
+      message: "Shorter?",
+      notes: [{ title: "Plan", path: "work/plan", content: "# Plan\n\nText" }],
+      selection: { title: "Plan", text: "Text" },
+    });
+    expect(prompt).toBe(
+      '<note title="Plan" path="work/plan">\n# Plan\n\nText\n</note>\n\n' +
+        '<selection note="Plan">\nText\n</selection>\n\n' +
+        "Shorter?",
+    );
+  });
+
+  it("replays the earlier messages of a branch", () => {
+    const history: ChatTurn[] = [
+      { role: "user", text: "Hi" },
+      { role: "assistant", text: "Hello" },
+    ];
+    expect(buildChatPrompt({ history, message: "And now?", notes: [] })).toBe(
+      "Earlier messages of this chat:\n<transcript>\n<user>\nHi\n</user>\n" +
+        "<assistant>\nHello\n</assistant>\n</transcript>\n\nAnd now?",
+    );
+  });
+
+  it("shortens a long note and escapes quotes in attributes", () => {
+    const prompt = buildChatPrompt({
+      history: [],
+      message: "Q",
+      notes: [{ title: 'A "B"', path: "a", content: "x".repeat(30_000) }],
+    });
+    expect(prompt).toContain('title="A &quot;B&quot;"');
+    expect(prompt).toContain("x".repeat(24_000) + "\n[…]\n</note>");
+    expect(prompt).not.toContain("x".repeat(24_001));
+  });
+});
+
+describe("chatTitle", () => {
+  const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] }) as never;
+
+  it("is the first line of the first user message, shortened", () => {
+    expect(chatTitle([user("Plan the week\nwith details")])).toBe("Plan the week");
+    expect(chatTitle([user("x".repeat(80))])).toBe(`${"x".repeat(59)}…`);
+  });
+
+  it("falls back for an empty chat", () => {
+    expect(chatTitle([])).toBe("New chat");
+  });
+});

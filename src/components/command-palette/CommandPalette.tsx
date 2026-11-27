@@ -46,6 +46,7 @@ import {
   FolderIcon,
   FolderPlusIcon,
   KeyboardIcon,
+  SparklesIcon,
   NoteIcon,
 } from "../icons";
 import { mod, shift } from "../../lib/platform";
@@ -66,6 +67,7 @@ interface CommandPaletteProps {
   focusMode?: boolean;
   onToggleFocusMode?: () => void;
   editorRef?: React.RefObject<Editor | null>;
+  onToggleAiPanel?: () => void;
 }
 
 export function CommandPalette({
@@ -76,6 +78,7 @@ export function CommandPalette({
   focusMode,
   onToggleFocusMode,
   editorRef,
+  onToggleAiPanel,
 }: CommandPaletteProps) {
   const {
     notes,
@@ -394,6 +397,19 @@ export function CommandPalette({
       });
     }
 
+    if (onToggleAiPanel) {
+      baseCommands.push({
+        id: "toggle-ai-chat",
+        label: "Toggle AI Chat",
+        shortcut: `${mod} ${shift} J`,
+        icon: <SparklesIcon className="w-4.5 h-4.5 stroke-[1.5]" />,
+        action: () => {
+          onToggleAiPanel();
+          onClose();
+        },
+      });
+    }
+
     // Keyboard shortcuts, settings, and theme commands at the bottom
     baseCommands.push(
       {
@@ -472,6 +488,7 @@ export function CommandPalette({
     notesFolder,
     closeNotesFolder,
     onOpenShortcuts,
+    onToggleAiPanel,
   ]);
 
   // Debounced search using Tantivy (local state, doesn't affect sidebar)
