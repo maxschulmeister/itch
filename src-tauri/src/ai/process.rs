@@ -67,19 +67,21 @@ pub struct JsonProcess {
 }
 
 impl JsonProcess {
-    /// Starts `command` in the temp folder. Each stdout line that is a JSON
-    /// value goes to `on_message`, in order, with a writer for answers. When
-    /// stdout closes (the tool
-    /// exited), `on_exit` gets a message for the user that names `tool` and
-    /// contains the last stderr line.
+    /// Starts `command` in its working folder, else in the temp folder. Each
+    /// stdout line that is a JSON value goes to `on_message`, in order, with
+    /// a writer for answers. When stdout closes (the tool exited), `on_exit`
+    /// gets a message for the user that names `tool` and contains the last
+    /// stderr line.
     pub fn spawn(
         tool: &'static str,
         mut command: Command,
         mut on_message: impl FnMut(Value, &JsonWriter) + Send + 'static,
         on_exit: impl FnOnce(String) + Send + 'static,
     ) -> Result<Self, String> {
+        if command.get_current_dir().is_none() {
+            command.current_dir(std::env::temp_dir());
+        }
         let mut child = command
-            .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -198,6 +200,30 @@ mod tests {
         assert_eq!(
             messages.recv_timeout(Duration::from_secs(10)).unwrap(),
             serde_json::json!({ "a": "x\u{2028}y" })
+        );
+    }
+
+    #[test]
+    fn keeps_the_working_folder_of_the_command() {
+        let folder = crate::ai::test_support::TempFile::new("json-cwd");
+        std::fs::create_dir_all(&folder.path).unwrap();
+        let (_file, program) = fake_tool("printf '{\"cwd\":\"%s\"}\\n' \"$(pwd -P)\"");
+        let mut command = Command::new(program);
+        command.current_dir(&folder.path);
+        let (tx, messages) = mpsc::channel();
+        let _process = JsonProcess::spawn(
+            "tool",
+            command,
+            move |value, _| {
+                let _ = tx.send(value);
+            },
+            |_| {},
+        )
+        .unwrap();
+        let message = messages.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            message["cwd"].as_str().map(std::path::PathBuf::from),
+            Some(folder.path.canonicalize().unwrap())
         );
     }
 

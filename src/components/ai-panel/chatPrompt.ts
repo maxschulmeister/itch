@@ -1,26 +1,29 @@
 import type { ThreadMessage } from "@assistant-ui/react";
-import type { AiProvider } from "../../services/inlineAi";
+import type { AiProvider, AiToolAccess } from "../../services/inlineAi";
 
 /** Maximum characters of one note in a prompt, like the inline AI. */
 const NOTE_BUDGET_CHARS = 24_000;
 
-/** The CLI session of a chat: its tool, and the message ids it has seen. */
+/** The CLI session of a chat: its tool, tool access, and the message ids it has seen. */
 export interface ChatSession {
   provider: AiProvider;
+  tools: AiToolAccess;
   seen: string[];
 }
 
 /**
  * True when the new message list continues what the session has seen: then
  * only the new message goes to the tool. After a retry, an edit or a branch
- * switch, the tool must start again with the transcript of the branch.
+ * switch, the tool must start again with the transcript of the branch. A
+ * new tool or tool access also starts the tool again.
  */
 export function continuesSession(
   session: ChatSession | undefined,
   provider: AiProvider,
+  tools: ChatSession["tools"],
   messageIds: string[],
 ): boolean {
-  if (!session || session.provider !== provider) return false;
+  if (!session || session.provider !== provider || session.tools !== tools) return false;
   const earlier = messageIds.slice(0, -1);
   return (
     earlier.length === session.seen.length &&

@@ -190,8 +190,8 @@ describe("chat model adapter", () => {
       content: [{ type: "text", text: "Par" }],
       status: { type: "incomplete", reason: "cancelled" },
     });
-    senders[1]({ type: "done", text: "Done", aborted: false });
-    expect((await drain(second)).slice(-1)[0]?.content).toEqual([{ type: "text", text: "Done" }]);
+    senders[1]({ type: "done", text: "Par", aborted: false });
+    expect((await drain(second)).slice(-1)[0]?.content).toEqual([{ type: "text", text: "Par" }]);
   });
 
   it("saves a checkpoint before the prompt and puts it on the answer", async () => {
@@ -217,6 +217,82 @@ describe("chat model adapter", () => {
     expect(order).toEqual(["checkpoint", "context", "prompt"]);
     expect(results[0]).toEqual({ metadata: { custom: { checkpoint: "c0ffee" } }, content: [] });
     expect(results.every((r) => r.metadata?.custom?.checkpoint === "c0ffee")).toBe(true);
+  });
+
+  it("starts a new session with the transcript when the tool access changes", async () => {
+    const checkpoints = ["c0ffee", null];
+    const chat = createChatAdapter({
+      getSettings: () => Promise.resolve({ provider: "pi", model: "", thinking: "" }),
+      readContext: () => Promise.resolve({ notes: [] }),
+      beforeTurn: () => Promise.resolve(checkpoints.shift() ?? null),
+    });
+    await run(chat, options([message("u1", "user", "Hi")], "a1"));
+    await run(chat, options([message("u1", "user", "Hi"), message("a1", "assistant", "Hi"), message("u2", "user", "More")], "a2"));
+    expect(ai.prompts[1].sessionId).not.toBe(ai.prompts[0].sessionId);
+    expect(ai.prompts[1].request.instruction).toContain("<transcript>");
+  });
+
+  it("gives the tools write access only with a checkpoint", async () => {
+    const turn = async (checkpoint: string | null) => {
+      const chat = createChatAdapter({
+        getSettings: () => Promise.resolve({ provider: "pi", model: "", thinking: "" }),
+        readContext: () => Promise.resolve({ notes: [] }),
+        beforeTurn: () => Promise.resolve(checkpoint),
+      });
+      await run(chat, options([message("u1", "user", "Hi")], "a1"));
+      return ai.prompts[ai.prompts.length - 1].request.tools;
+    };
+    expect(await turn("c0ffee")).toBe("write");
+    expect(await turn(null)).toBe("read");
+  });
+
+  it("keeps text, tool calls and their results in order", async () => {
+    ai.script = [
+      { type: "delta", text: "Let me look. " },
+      { type: "toolCall", id: "t1", name: "read", input: { path: "plan.md" } },
+      { type: "toolResult", id: "t1", output: "# Plan", isError: false },
+      { type: "delta", text: "It is a plan." },
+      // With tools, the final text of some tools is only the last message.
+      { type: "done", text: "It is a plan.", aborted: false },
+    ];
+    const results = await run(adapter(), options([message("u1", "user", "Hi")], "a1"));
+    expect(results[results.length - 1].content).toEqual([
+      { type: "text", text: "Let me look. " },
+      {
+        type: "tool-call",
+        toolCallId: "t1",
+        toolName: "read",
+        args: { path: "plan.md" },
+        argsText: '{"path":"plan.md"}',
+        result: "# Plan",
+        isError: false,
+      },
+      { type: "text", text: "It is a plan." },
+    ]);
+  });
+
+  it("updates a tool call that comes again with its input, and skips empty text", async () => {
+    ai.script = [
+      { type: "reasoning", text: "" },
+      { type: "toolCall", id: "t1", name: "read", input: {} },
+      // An update without a name keeps the name of the call.
+      { type: "toolCall", id: "t1", name: "", input: { path: "plan.md" } },
+      { type: "toolResult", id: "t1", output: "# Plan", isError: false },
+      { type: "delta", text: "" },
+      { type: "done", text: "", aborted: false },
+    ];
+    const results = await run(adapter(), options([message("u1", "user", "Hi")], "a1"));
+    expect(results[results.length - 1].content).toEqual([
+      {
+        type: "tool-call",
+        toolCallId: "t1",
+        toolName: "read",
+        args: { path: "plan.md" },
+        argsText: '{"path":"plan.md"}',
+        result: "# Plan",
+        isError: false,
+      },
+    ]);
   });
 
   it("asks for an AI tool when none is installed", async () => {

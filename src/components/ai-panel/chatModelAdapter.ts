@@ -1,4 +1,5 @@
 import type { ChatModelAdapter, ChatModelRunResult } from "@assistant-ui/react";
+import type { ReadonlyJSONValue } from "assistant-stream/utils";
 import {
   abortAi,
   closeAiSession,
@@ -33,6 +34,22 @@ export interface ChatAdapter extends ChatModelAdapter {
   close(threadId: string): void;
   /** Stops the tools of all chats. */
   closeAll(): void;
+}
+
+type Part =
+  | { type: "text" | "reasoning"; text: string }
+  | {
+      type: "tool-call";
+      toolCallId: string;
+      toolName: string;
+      args: Record<string, ReadonlyJSONValue>;
+      argsText: string;
+      result?: string;
+      isError?: boolean;
+    };
+
+function isObject(value: unknown): value is Record<string, ReadonlyJSONValue> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** The CLI session of a chat, and the end of its open run. */
@@ -118,9 +135,6 @@ export function createChatAdapter({
       for (const other of [...sessions.keys()]) {
         if (other !== threadId) close(other);
       }
-      const ids = messages.map((message) => message.id);
-      const continues = continuesSession(sessions.get(threadId), provider, ids);
-      if (!continues) close(threadId);
 
       // Save the open note and a checkpoint before the context is read: the
       // save can rename the note.
@@ -129,6 +143,12 @@ export function createChatAdapter({
       const metadata = checkpoint ? { custom: { checkpoint } } : undefined;
       // The answer gets its checkpoint at once, also when it ends early.
       if (metadata) yield { metadata, content: [] };
+      // Changes to files only with a checkpoint to restore them.
+      const tools = checkpoint ? "write" : "read";
+
+      const ids = messages.map((message) => message.id);
+      const continues = continuesSession(sessions.get(threadId), provider, tools, ids);
+      if (!continues) close(threadId);
 
       const last = messages[messages.length - 1];
       const instruction = buildChatPrompt({
@@ -146,6 +166,7 @@ export function createChatAdapter({
       const session: Session = sessions.get(threadId) ?? {
         id: `chat-${crypto.randomUUID()}`,
         provider,
+        tools,
         seen: [],
       };
       sessions.set(threadId, session);
@@ -165,30 +186,37 @@ export function createChatAdapter({
         {
           instruction,
           kind: "chat",
+          tools,
           model: model || undefined,
           thinking: thinking || undefined,
         },
         queue.push,
       ).catch(queue.fail);
 
-      let reasoning = "";
-      let text = "";
+      // The parts in the order of the events. A part only once it has
+      // content: an empty last part would end the streaming state of the
+      // part before it.
+      let parts: Part[] = [];
+      const addText = (type: "text" | "reasoning", text: string) => {
+        if (!text) return;
+        const last = parts[parts.length - 1];
+        parts =
+          last?.type === type
+            ? [...parts.slice(0, -1), { type, text: last.text + text }]
+            : [...parts, { type, text }];
+      };
+      const isCall = (id: string) => (part: Part) => part.type === "tool-call" && part.toolCallId === id;
       let answered = false;
-      // A part only once it has text: an empty last part would end the
-      // streaming state of the part before it.
-      const result = (): ChatModelRunResult => ({
-        metadata,
-        content: [
-          ...(reasoning ? [{ type: "reasoning" as const, text: reasoning }] : []),
-          ...(text ? [{ type: "text" as const, text }] : []),
-        ],
-      });
+      const result = (): ChatModelRunResult => ({ metadata, content: parts });
       try {
         for (;;) {
           const event = await queue.next();
           if (event.type === "error") throw new Error(event.message);
           if (event.type === "done") {
-            text = event.text || text;
+            // The streamed text is the answer: with tools, the final text of
+            // some tools is only their last message. The final text counts
+            // only when nothing was streamed.
+            if (!parts.some((part) => part.type === "text")) addText("text", event.text);
             answered = !event.aborted && !abortSignal.aborted;
             // A run that `close` ended shows as stopped, like a Stop.
             yield event.aborted && !abortSignal.aborted
@@ -196,9 +224,35 @@ export function createChatAdapter({
               : result();
             return;
           }
-          if (event.type === "delta") text += event.text;
-          else reasoning += event.text;
-          yield result();
+          const before = parts;
+          if (event.type === "toolCall") {
+            const args = isObject(event.input) ? event.input : {};
+            // A tool can send a call again, with its input: update it. A
+            // call again without a name keeps the name.
+            const old = parts.find(isCall(event.id));
+            const call = {
+              type: "tool-call" as const,
+              toolCallId: event.id,
+              toolName: event.name || (old?.type === "tool-call" ? old.toolName : "tool"),
+              args,
+              argsText: JSON.stringify(args),
+            };
+            if (!old) {
+              parts = [...parts, call];
+            } else if (old.type === "tool-call" && (old.toolName !== call.toolName || old.argsText !== call.argsText)) {
+              parts = parts.map((part) => (isCall(event.id)(part) ? { ...part, ...call } : part));
+            }
+          } else if (event.type === "toolResult") {
+            if (parts.some(isCall(event.id))) {
+              parts = parts.map((part) =>
+                isCall(event.id)(part) ? { ...part, result: event.output, isError: event.isError } : part,
+              );
+            }
+          } else {
+            addText(event.type === "delta" ? "text" : "reasoning", event.text);
+          }
+          // Nothing new, nothing to show.
+          if (parts !== before) yield result();
         }
       } finally {
         abortSignal.removeEventListener("abort", stop);

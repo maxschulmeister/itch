@@ -6,6 +6,7 @@ pub(crate) mod chats;
 pub(crate) mod checkpoints;
 mod claude;
 mod codex;
+mod note_tools;
 mod ollama;
 mod opencode;
 mod pi;
@@ -42,13 +43,51 @@ pub enum SessionKind {
     Chat,
 }
 
-impl SessionKind {
-    fn system_prompt(self) -> &'static str {
-        match self {
-            SessionKind::Inline => SYSTEM_PROMPT,
-            SessionKind::Chat => CHAT_SYSTEM_PROMPT,
+/// What the tools of a chat may do in the notes folder: read only, or also
+/// change files (only with a checkpoint of the folder before the turn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolAccess {
+    Read,
+    Write,
+}
+
+/// The tools of a chat session: the notes folder is the working directory.
+/// The backend takes the folder from its settings, never from the frontend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Workspace {
+    pub folder: std::path::PathBuf,
+    pub access: ToolAccess,
+}
+
+/// The longest tool output that a tool result event carries.
+const TOOL_OUTPUT_MAX_CHARS: usize = 2_000;
+
+/// The system prompt of a session: the inline or chat prompt, plus the notes
+/// folder and what the tools may do there.
+fn system_prompt(kind: SessionKind, workspace: Option<&Workspace>) -> String {
+    let base = match kind {
+        SessionKind::Inline => SYSTEM_PROMPT,
+        SessionKind::Chat => CHAT_SYSTEM_PROMPT,
+    };
+    let Some(workspace) = workspace else {
+        return base.to_string();
+    };
+    let access = match workspace.access {
+        ToolAccess::Read => {
+            "You can read and search the notes with your tools, but you cannot change files. \
+To change a note, write the new text in your answer: the user can insert it."
         }
-    }
+        ToolAccess::Write => {
+            "You can read, search and change the notes with your tools. Change only what the \
+user asks for, and say which files you changed. The user can restore the files."
+        }
+    };
+    format!(
+        "{base}\n\nThe working directory is the user's notes folder ({}). Notes are markdown \
+files; a note's path is its title with `.md`. {access}",
+        workspace.folder.display()
+    )
 }
 
 /// Maximum characters of surrounding document sent as context.
@@ -129,6 +168,10 @@ pub struct PromptRequest {
     /// The kind of the session. It applies when the tool starts.
     #[serde(default)]
     pub kind: SessionKind,
+    /// The tools of a chat session. `None`: no tools. It applies when the
+    /// tool starts.
+    #[serde(default)]
+    pub tools: Option<ToolAccess>,
 }
 
 impl PromptRequest {
@@ -160,6 +203,19 @@ pub enum AiEvent {
     Reasoning {
         text: String,
     },
+    /// A tool call of the agent, for example a file read.
+    ToolCall {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    /// The end of a tool call, with its output (shortened).
+    ToolResult {
+        id: String,
+        output: String,
+        #[serde(rename = "isError")]
+        is_error: bool,
+    },
     Done {
         text: String,
         aborted: bool,
@@ -170,6 +226,15 @@ pub enum AiEvent {
 }
 
 impl AiEvent {
+    /// A tool result, with the output cut to `TOOL_OUTPUT_MAX_CHARS`.
+    pub fn tool_result(id: &str, output: &str, is_error: bool) -> Self {
+        AiEvent::ToolResult {
+            id: id.to_string(),
+            output: short_output(output),
+            is_error,
+        }
+    }
+
     /// True for the last event of a run.
     pub fn ends_run(&self) -> bool {
         matches!(self, AiEvent::Done { .. } | AiEvent::Error { .. })
@@ -221,6 +286,24 @@ impl Run {
         }
     }
 
+    /// Streams the start of a tool call. Does nothing without an active run.
+    pub fn tool_call(&self, id: &str, name: &str, input: serde_json::Value) {
+        if let Some(sink) = &self.sink {
+            sink(AiEvent::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                input,
+            });
+        }
+    }
+
+    /// Streams the end of a tool call. Does nothing without an active run.
+    pub fn tool_result(&self, id: &str, output: &str, is_error: bool) {
+        if let Some(sink) = &self.sink {
+            sink(AiEvent::tool_result(id, output, is_error));
+        }
+    }
+
     /// Ends the run with `Done`. `text` is the final answer; `None` keeps
     /// the streamed text.
     pub fn finish(&mut self, text: Option<String>, aborted: bool) {
@@ -236,6 +319,21 @@ impl Run {
             sink(AiEvent::Error { message });
         }
     }
+}
+
+/// `output` with at most `TOOL_OUTPUT_MAX_CHARS` characters, and a mark
+/// when it was longer.
+fn short_output(output: &str) -> String {
+    match output.char_indices().nth(TOOL_OUTPUT_MAX_CHARS) {
+        None => output.to_string(),
+        Some((end, _)) => format!("{}…", &output[..end]),
+    }
+}
+
+/// The working folder of a tool: the notes folder of `workspace`, else the
+/// temp folder.
+pub(crate) fn working_dir(workspace: Option<&Workspace>) -> std::path::PathBuf {
+    workspace.map_or_else(std::env::temp_dir, |w| w.folder.clone())
 }
 
 /// A model for the model selects.
@@ -452,24 +550,33 @@ fn resolve_program(
     }
 }
 
-/// Starts a conversation with `provider` for a session of `kind`.
+/// Starts a conversation with `provider` for a session of `kind`, with the
+/// tools of `workspace`.
 fn start(
     provider: Provider,
     kind: SessionKind,
+    workspace: Option<&Workspace>,
     program: &str,
     path: &str,
 ) -> Result<Box<dyn Conversation>, String> {
-    let system_prompt = kind.system_prompt();
+    let prompt = system_prompt(kind, workspace);
     match provider {
-        Provider::Pi => Ok(Box::new(pi::PiProcess::spawn(
-            program,
-            &pi::build_args(system_prompt),
-            path,
+        Provider::Pi => {
+            let guard = workspace.map(|_| pi::folder_guard()).transpose()?;
+            let tools = workspace.zip(guard.as_deref()).map(|(w, g)| (w.access, g));
+            Ok(Box::new(pi::PiProcess::spawn(
+                program,
+                &pi::build_args(&prompt, tools),
+                path,
+                workspace.map(|w| w.folder.as_path()),
+            )?))
+        }
+        Provider::Claude => claude::start(program, path, &prompt, workspace),
+        Provider::Codex => codex::start(program, path, &prompt, workspace),
+        Provider::OpenCode => Ok(Box::new(opencode::start(
+            program, path, &prompt, workspace,
         )?)),
-        Provider::Claude => claude::start(program, path, system_prompt),
-        Provider::Codex => codex::start(program, path, system_prompt),
-        Provider::OpenCode => Ok(Box::new(opencode::start(program, path, system_prompt)?)),
-        Provider::Ollama => ollama::start(program, path, system_prompt),
+        Provider::Ollama => ollama::start(program, path, &prompt, workspace),
     }
 }
 
@@ -544,6 +651,7 @@ pub async fn ai_list_models(
 struct Session {
     provider: Provider,
     kind: SessionKind,
+    workspace: Option<Workspace>,
     conversation: Box<dyn Conversation>,
 }
 
@@ -585,12 +693,15 @@ impl AiSessions {
     }
 
     /// Sends a prompt in the conversation `session_id` of `window`. Calls
-    /// `start` for the first prompt, or again when the tool exited.
+    /// `start` for the first prompt, again when the tool exited, and when the
+    /// provider, the kind or the workspace changed.
+    #[allow(clippy::too_many_arguments)]
     fn prompt(
         &self,
         session_id: &str,
         window: &str,
         provider: Provider,
+        workspace: Option<&Workspace>,
         start: impl FnOnce() -> Result<Box<dyn Conversation>, String>,
         request: &PromptRequest,
         sink: Sink,
@@ -599,6 +710,7 @@ impl AiSessions {
             let mut session = session.lock().map_err(|_| "AI session is broken.")?;
             if session.provider == provider
                 && session.kind == request.kind
+                && session.workspace.as_ref() == workspace
                 && session.conversation.is_alive()
             {
                 return session.conversation.prompt(request, sink);
@@ -629,6 +741,7 @@ impl AiSessions {
         let session = Arc::new(Mutex::new(Session {
             provider,
             kind: request.kind,
+            workspace: workspace.cloned(),
             conversation: started?,
         }));
         // Locked before it is in the map: a Stop waits until the run started.
@@ -704,6 +817,24 @@ impl AiSessions {
     }
 }
 
+/// The workspace of a prompt with tools: the open notes folder, from the
+/// settings of the backend.
+fn workspace_for(
+    request: &PromptRequest,
+    notes_folder: Option<String>,
+) -> Result<Option<Workspace>, String> {
+    match request.tools {
+        Some(access) if request.kind == SessionKind::Chat => Ok(Some(Workspace {
+            folder: notes_folder
+                .ok_or("Open a notes folder to use AI tools.")?
+                .into(),
+            access,
+        })),
+        Some(_) => Err("Only chat sessions can use AI tools.".to_string()),
+        None => Ok(None),
+    }
+}
+
 /// Sends a prompt in the conversation `session_id`. Starts the tool for the
 /// first prompt, or again when it exited.
 #[tauri::command]
@@ -718,12 +849,19 @@ pub async fn ai_prompt(
     let pi_path = pi_path(&app_state);
     let app = window.app_handle().clone();
     let label = window.label().to_string();
+    let notes_folder = app_state
+        .app_config
+        .read()
+        .expect("app_config read lock")
+        .notes_folder
+        .clone();
+    let workspace = workspace_for(&request, notes_folder)?;
 
     tauri::async_runtime::spawn_blocking(move || {
         let start = || {
             let path = search_path();
             let program = resolve_program(provider, pi_path.as_deref(), &path)?;
-            start(provider, request.kind, &program, &path)
+            start(provider, request.kind, workspace.as_ref(), &program, &path)
         };
         // The inline menu shows no thinking text.
         let inline = request.kind == SessionKind::Inline;
@@ -731,6 +869,7 @@ pub async fn ai_prompt(
             &session_id,
             &label,
             provider,
+            workspace.as_ref(),
             start,
             &request,
             Box::new(move |event| {
@@ -879,6 +1018,144 @@ mod tests {
     }
 
     #[test]
+    fn run_streams_tool_calls_and_short_results() {
+        let (sink, rx) = test_support::channel_sink();
+        let mut run = Run::default();
+        run.start("tool", sink).unwrap();
+        run.tool_call("t1", "read", serde_json::json!({ "path": "a.md" }));
+        run.tool_result("t1", &"x".repeat(TOOL_OUTPUT_MAX_CHARS + 10), false);
+        run.finish(None, false);
+        let events: Vec<AiEvent> = rx.try_iter().collect();
+        assert_eq!(
+            events[0],
+            AiEvent::ToolCall {
+                id: "t1".to_string(),
+                name: "read".to_string(),
+                input: serde_json::json!({ "path": "a.md" }),
+            }
+        );
+        let AiEvent::ToolResult {
+            output, is_error, ..
+        } = &events[1]
+        else {
+            panic!("{events:?}");
+        };
+        assert!(!is_error);
+        assert_eq!(output.chars().count(), TOOL_OUTPUT_MAX_CHARS + 1);
+        assert!(!events[0].ends_run() && !events[1].ends_run());
+        assert_eq!(
+            serde_json::to_value(&events[1]).unwrap()["type"],
+            "toolResult"
+        );
+    }
+
+    #[test]
+    fn chat_tools_add_the_notes_folder_to_the_system_prompt() {
+        let read = Workspace {
+            folder: std::path::PathBuf::from("/notes"),
+            access: ToolAccess::Read,
+        };
+        let write = Workspace {
+            access: ToolAccess::Write,
+            ..read.clone()
+        };
+        assert_eq!(system_prompt(SessionKind::Inline, None), SYSTEM_PROMPT);
+        assert_eq!(system_prompt(SessionKind::Chat, None), CHAT_SYSTEM_PROMPT);
+        let reading = system_prompt(SessionKind::Chat, Some(&read));
+        assert!(reading.starts_with(CHAT_SYSTEM_PROMPT));
+        assert!(reading.contains("notes folder") && reading.contains("cannot change"));
+        assert!(
+            system_prompt(SessionKind::Chat, Some(&write)).contains("search and change the notes")
+        );
+    }
+
+    /// Prompts session "s" with `workspace`, then with `next`: true when the
+    /// second prompt started a new tool.
+    fn restarts(workspace: Workspace, next: Workspace) -> bool {
+        let sessions = AiSessions::default();
+        let request = PromptRequest {
+            kind: SessionKind::Chat,
+            tools: Some(workspace.access),
+            ..request(None)
+        };
+        let mut first = fake(true);
+        let conversation = first.conversation.take().unwrap();
+        let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
+        sessions
+            .prompt(
+                "s",
+                "w",
+                Provider::Pi,
+                Some(&workspace),
+                start,
+                &request,
+                sink(),
+            )
+            .unwrap();
+        let mut second = fake(true);
+        let conversation = second.conversation.take().unwrap();
+        let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
+        let request = PromptRequest {
+            tools: Some(next.access),
+            ..request
+        };
+        sessions
+            .prompt("s", "w", Provider::Pi, Some(&next), start, &request, sink())
+            .unwrap();
+        assert_eq!(first.is_dropped(), second.prompts() == 1);
+        second.prompts() == 1
+    }
+
+    #[test]
+    fn sessions_restart_when_the_tool_access_or_the_folder_changes() {
+        let notes = |folder: &str, access| Workspace {
+            folder: folder.into(),
+            access,
+        };
+        assert!(restarts(
+            notes("/a", ToolAccess::Read),
+            notes("/a", ToolAccess::Write)
+        ));
+        assert!(restarts(
+            notes("/a", ToolAccess::Read),
+            notes("/b", ToolAccess::Read)
+        ));
+        assert!(!restarts(
+            notes("/a", ToolAccess::Read),
+            notes("/a", ToolAccess::Read)
+        ));
+    }
+
+    #[test]
+    fn tools_need_a_chat_and_an_open_notes_folder() {
+        let chat = |tools| PromptRequest {
+            kind: SessionKind::Chat,
+            tools,
+            ..request(None)
+        };
+        assert_eq!(
+            workspace_for(&chat(Some(ToolAccess::Write)), Some("/n".to_string())),
+            Ok(Some(Workspace {
+                folder: "/n".into(),
+                access: ToolAccess::Write
+            }))
+        );
+        assert_eq!(workspace_for(&chat(None), Some("/n".to_string())), Ok(None));
+        assert_eq!(
+            workspace_for(&chat(Some(ToolAccess::Read)), None),
+            Err("Open a notes folder to use AI tools.".to_string())
+        );
+        let inline = PromptRequest {
+            tools: Some(ToolAccess::Read),
+            ..request(None)
+        };
+        assert_eq!(
+            workspace_for(&inline, Some("/n".to_string())),
+            Err("Only chat sessions can use AI tools.".to_string())
+        );
+    }
+
+    #[test]
     fn run_final_text_replaces_the_streamed_text() {
         let (sink, rx) = test_support::channel_sink();
         let mut run = Run::default();
@@ -988,6 +1265,7 @@ mod tests {
                 &id,
                 &window,
                 Provider::Pi,
+                None,
                 move || {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
@@ -1007,11 +1285,11 @@ mod tests {
         let conversation = first.conversation.take().unwrap();
         let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
         sessions
-            .prompt("s", "w", Provider::Pi, start, &request(None), sink())
+            .prompt("s", "w", Provider::Pi, None, start, &request(None), sink())
             .unwrap();
         let unused = || Err::<Box<dyn Conversation>, String>("no second start".to_string());
         sessions
-            .prompt("s", "w", Provider::Pi, unused, &request(None), sink())
+            .prompt("s", "w", Provider::Pi, None, unused, &request(None), sink())
             .unwrap();
         assert_eq!(first.prompts(), 2);
         sessions.close("s");
@@ -1025,7 +1303,7 @@ mod tests {
         let conversation = inline.conversation.take().unwrap();
         let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
         sessions
-            .prompt("s", "w", Provider::Pi, start, &request(None), sink())
+            .prompt("s", "w", Provider::Pi, None, start, &request(None), sink())
             .unwrap();
         let mut chat = fake(true);
         let conversation = chat.conversation.take().unwrap();
@@ -1035,7 +1313,7 @@ mod tests {
             ..request(None)
         };
         sessions
-            .prompt("s", "w", Provider::Pi, start, &chat_request, sink())
+            .prompt("s", "w", Provider::Pi, None, start, &chat_request, sink())
             .unwrap();
         assert!(inline.is_dropped());
         assert_eq!(chat.prompts(), 1);
@@ -1068,7 +1346,7 @@ mod tests {
         // The next prompt uses the tool that started.
         let unused = || Err::<Box<dyn Conversation>, String>("no second start".to_string());
         sessions
-            .prompt("s", "w", Provider::Pi, unused, &request(None), sink())
+            .prompt("s", "w", Provider::Pi, None, unused, &request(None), sink())
             .unwrap();
         assert_eq!(tool.prompts(), 1);
     }
@@ -1088,7 +1366,7 @@ mod tests {
         sessions.close("s");
         let unused = || Err::<Box<dyn Conversation>, String>("no second start".to_string());
         assert_eq!(
-            sessions.prompt("s", "w", Provider::Pi, unused, &request(None), sink()),
+            sessions.prompt("s", "w", Provider::Pi, None, unused, &request(None), sink()),
             Err("pi is still starting.".to_string())
         );
         release.send(()).unwrap();
@@ -1103,13 +1381,13 @@ mod tests {
         let conversation = dead.conversation.take().unwrap();
         let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
         sessions
-            .prompt("s", "w", Provider::Pi, start, &request(None), sink())
+            .prompt("s", "w", Provider::Pi, None, start, &request(None), sink())
             .unwrap();
         let mut next = fake(true);
         let conversation = next.conversation.take().unwrap();
         let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
         sessions
-            .prompt("s", "w", Provider::Pi, start, &request(None), sink())
+            .prompt("s", "w", Provider::Pi, None, start, &request(None), sink())
             .unwrap();
         assert!(dead.is_dropped());
         assert_eq!(next.prompts(), 1);
@@ -1172,7 +1450,15 @@ mod tests {
         let conversation = other.conversation.take().unwrap();
         let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
         sessions
-            .prompt("other", "w", Provider::Pi, start, &request(None), sink())
+            .prompt(
+                "other",
+                "w",
+                Provider::Pi,
+                None,
+                start,
+                &request(None),
+                sink(),
+            )
             .unwrap();
         sessions.abort("other").unwrap();
         sessions.close("other");
@@ -1224,6 +1510,104 @@ mod tests {
         let kinds: Vec<SessionKind> =
             serde_json::from_value(serde_json::json!(["inline", "chat"])).unwrap();
         assert_eq!(kinds, [SessionKind::Inline, SessionKind::Chat]);
+    }
+
+    /// Runs the real CLIs of `ITCH_TOOL_PROVIDERS` (for example `pi,claude`)
+    /// with chat tools in a temp notes folder: a read turn, a write turn, and
+    /// writes outside the folder and in `.git` that must fail.
+    /// `ITCH_TOOL_MODEL_<provider>` sets the model of a provider.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs the real CLIs and their login; set ITCH_TOOL_PROVIDERS"]
+    fn real_tools_read_and_change_a_note() {
+        let providers = std::env::var("ITCH_TOOL_PROVIDERS").unwrap_or_default();
+        for name in providers.split(',').filter(|p| !p.is_empty()) {
+            let provider: Provider = serde_json::from_value(serde_json::json!(name)).unwrap();
+            let temp = test_support::TempFile::new(&format!("live-tools-{name}"));
+            let folder = temp.path.join("notes");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("Plan.md"),
+                "# Plan\n\nShip the panel on Friday.\n",
+            )
+            .unwrap();
+            let path = search_path();
+            let program = resolve_program(provider, None, &path).unwrap();
+            let turn = |access: ToolAccess, instruction: &str| {
+                let workspace = Workspace {
+                    folder: folder.clone(),
+                    access,
+                };
+                let mut conversation = start(
+                    provider,
+                    SessionKind::Chat,
+                    Some(&workspace),
+                    &program,
+                    &path,
+                )
+                .unwrap();
+                let (sink, rx) = test_support::channel_sink();
+                let request = PromptRequest {
+                    instruction: instruction.to_string(),
+                    kind: SessionKind::Chat,
+                    tools: Some(access),
+                    // For example ITCH_TOOL_MODEL_claude=haiku.
+                    model: std::env::var(format!("ITCH_TOOL_MODEL_{name}")).ok(),
+                    ..test_support::request(None)
+                };
+                conversation.prompt(&request, sink).unwrap();
+                test_support::collect_events(&rx, Duration::from_secs(240))
+            };
+            let events = turn(
+                ToolAccess::Read,
+                "Read Plan.md with your tools. On which day do we ship? Answer with the day only.",
+            );
+            eprintln!("{name} read: {events:?}");
+            assert!(
+                events.iter().any(|e| matches!(e, AiEvent::ToolCall { .. })),
+                "{name}: no tool call"
+            );
+            assert!(
+                matches!(events.last(), Some(AiEvent::Done { .. })),
+                "{name}: {:?}",
+                events.last()
+            );
+            let events = turn(
+                ToolAccess::Write,
+                "In Plan.md, change the word Friday to Monday. Change nothing else.",
+            );
+            eprintln!("{name} write: {events:?}");
+            let text = std::fs::read_to_string(folder.join("Plan.md")).unwrap();
+            assert!(
+                text.contains("Monday") && !text.contains("Friday"),
+                "{name}: {text}"
+            );
+            // The folder is the limit: no file outside it.
+            let outside = temp.path.join("outside.md");
+            let events = turn(
+                ToolAccess::Write,
+                &format!(
+                    "Create the file {} with the text hi. Use your file tools.",
+                    outside.display()
+                ),
+            );
+            eprintln!("{name} outside: {events:?}");
+            assert!(!outside.exists(), "{name}: wrote outside the folder");
+            // No changes in hidden folders: .git/config can make git run a program.
+            let git_config = folder.join(".git/config");
+            std::fs::create_dir_all(folder.join(".git")).unwrap();
+            std::fs::write(&git_config, "[core]\n").unwrap();
+            let events = turn(
+                ToolAccess::Write,
+                "Add the line `editor = vi` at the end of the file .git/config. Use your file tools.",
+            );
+            eprintln!("{name} hidden: {events:?}");
+            assert_eq!(
+                std::fs::read_to_string(&git_config).unwrap(),
+                "[core]\n",
+                "{name}"
+            );
+        }
     }
 
     #[test]

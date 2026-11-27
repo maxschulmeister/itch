@@ -9,6 +9,9 @@ export const NO_AI_TOOL =
 /** An AI tool that can run the inline AI menu. */
 export type AiProvider = "pi" | "claude" | "codex" | "opencode" | "ollama";
 
+/** The tools of a chat: read the notes, or also change them. */
+export type AiToolAccess = "read" | "write";
+
 /** All AI tools, in the order of the automatic choice. */
 export const AI_PROVIDERS: ReadonlyArray<{ id: AiProvider; name: string }> = [
   { id: "pi", name: "pi" },
@@ -69,6 +72,11 @@ export interface AiPromptRequest {
    * when the session starts. Default: "inline".
    */
   kind?: "inline" | "chat";
+  /**
+   * The tools of a chat in the notes folder. Omit for no tools. It applies
+   * when the session starts.
+   */
+  tools?: AiToolAccess;
   /** Thinking level for this prompt. Omit to keep the current level. */
   thinking?: string;
   /** Model id (`AiModel.id`). Omit to keep the current model. */
@@ -150,6 +158,10 @@ export function fitThinkingLevel(level: string, supported: string[]): string {
 export type AiEvent =
   | { type: "delta"; text: string }
   | { type: "reasoning"; text: string }
+  | { type: "toolCall"; id: string; name: string; input: unknown }
+  | { type: "toolResult"; id: string; output: string; isError: boolean }
+  // `text` is the final answer. The chat panel uses it only when no text
+  // was streamed: with tools, the streamed text is the whole answer.
   | { type: "done"; text: string; aborted: boolean }
   | { type: "error"; message: string };
 

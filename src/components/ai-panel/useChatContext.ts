@@ -29,6 +29,9 @@ export interface ChatContextState {
 
 const LABEL_MAX_CHARS = 60;
 
+/** The file of a note in the notes folder: its id with `.md`. */
+const notePath = (id: string) => `${id}.md`;
+
 /**
  * The context badges of the chat panel: the open note, the editor
  * selection and the notes that the user mentions with `[[`. Returns the
@@ -85,7 +88,7 @@ export function useChatContext(
     if (note) {
       notes.push({
         title: note.title,
-        path: note.id,
+        path: notePath(note.id),
         content: editorReady
           ? documentMarkdown(editorReady)
           : (await readNote(note.id)).content,
@@ -107,7 +110,7 @@ export function useChatContext(
         setMentions((list) => list.filter((n) => n.id !== mention.id));
         toast.error(`“${mention.title}” is no longer in the notes folder.`);
       } else {
-        notes.push({ title: mention.title, path: mention.id, content });
+        notes.push({ title: mention.title, path: notePath(mention.id), content });
       }
     });
     const range = editorReady?.state.selection;

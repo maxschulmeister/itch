@@ -4,21 +4,22 @@
 
 use super::process::{exit_message, kill_tree, read_stderr_tail, SpawnTree};
 use super::rpc::{Rpc, RpcHandler};
-use super::{build_prompt, Conversation, Model, ModelList, PromptRequest, Run, Sink};
+use super::{
+    build_prompt, working_dir, Conversation, Model, ModelList, PromptRequest, Run, Sink,
+    ToolAccess, Workspace,
+};
 use crate::no_window_cmd;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TOOL: &str = "OpenCode";
-/// The OpenCode agent that Itch defines: our system prompt and no tools.
+/// The OpenCode agent that Itch defines: our system prompt and the chat
+/// tools, if any.
 const AGENT: &str = "itch";
 /// Time OpenCode has to start and open a session. The first start after an
 /// install or update is slow.
@@ -28,117 +29,97 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time `opencode models` has to list the models.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A permission or policy rule for all resources of `action`.
+fn rule(action: &str, effect: &str) -> Value {
+    json!({ "action": action, "resource": "*", "effect": effect })
+}
+
+/// The permission rules of the `itch` agent: no tool, or the file tools of
+/// chat tools. The last matching rule wins, and agent rules come after the
+/// user's rules.
+fn permissions(tools: Option<ToolAccess>) -> Value {
+    let mut rules = vec![rule("*", "deny")];
+    if tools.is_some() {
+        rules.extend(["read", "glob", "grep"].map(|action| rule(action, "allow")));
+    }
+    if tools == Some(ToolAccess::Write) {
+        // No changes in hidden files and folders (.git, .obsidian):
+        // checkpoints leave them out, and .git/config can make git run a
+        // program. `*` also matches `/`.
+        rules.extend([
+            rule("edit", "allow"),
+            json!({ "action": "edit", "resource": ".*", "effect": "deny" }),
+            json!({ "action": "edit", "resource": "*/.*", "effect": "deny" }),
+        ]);
+    }
+    Value::Array(rules)
+}
+
 /// OpenCode config that Itch adds on top of the user config: the `itch`
-/// agent, which has the Itch system prompt and may use no tool, no title
-/// agent (it sends the first prompt to a second model call), and the user
-/// MCP servers `mcp_servers` turned off.
-fn config_content(mcp_servers: &[String], system_prompt: &str) -> String {
-    let mcp: serde_json::Map<String, Value> = mcp_servers
-        .iter()
-        .map(|name| (name.clone(), json!({ "enabled": false })))
-        .collect();
+/// agent, which has the Itch system prompt and the tools of `tools`, no
+/// title agent (it sends the first prompt to a second model call), and
+/// policies that turn off all MCP servers, skills and plugins, also those of
+/// a project config in the notes folder. Policies need OpenCode 2.2.3.
+fn config_content(system_prompt: &str, tools: Option<ToolAccess>) -> String {
     json!({
-        "agent": {
-            "title": { "disable": true },
+        "agents": {
+            "title": { "disabled": true },
             AGENT: {
                 "description": "Itch writing assistant",
                 "mode": "primary",
-                "prompt": system_prompt,
-                "permission": { "*": "deny" },
+                "system": system_prompt,
+                "permissions": permissions(tools),
             },
         },
-        "mcp": mcp,
+        "policies": [
+            rule("mcp.use", "deny"),
+            rule("skill.use", "deny"),
+            rule("plugin.use", "deny"),
+        ],
     })
     .to_string()
 }
 
-/// The MCP server names in the resolved config of `opencode debug config`.
-fn mcp_server_names(config: &str) -> Result<Vec<String>, String> {
-    let config: Value = serde_json::from_str(config)
-        .map_err(|e| format!("Failed to read the {TOOL} config: {e}"))?;
-    Ok(config["mcp"]
-        .as_object()
-        .map(|servers| servers.keys().cloned().collect())
-        .unwrap_or_default())
-}
+const TOO_OLD: &str = "Itch needs OpenCode 2.2.3 or later. Update OpenCode.";
 
-/// A new temp file that only the user can read. Removed on drop.
-struct PrivateFile(PathBuf);
-
-impl PrivateFile {
-    fn create() -> Result<(Self, File), String> {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("itch-opencode-{}-{n}", std::process::id()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options
-            .open(&path)
-            .map_err(|e| format!("Failed to create a temp file: {e}"))?;
-        Ok((Self(path), file))
+/// Checks the OpenCode version in the `initialize` result: older versions
+/// do not know the Itch config, or ignore its policies.
+fn check_version(initialize: &Value) -> Result<(), String> {
+    let version: Vec<u64> = initialize["agentInfo"]["version"]
+        .as_str()
+        .unwrap_or_default()
+        .split(['.', '-'])
+        .take(3)
+        .map_while(|part| part.parse().ok())
+        .collect();
+    if version.len() == 3 && version >= vec![2, 2, 3] {
+        Ok(())
+    } else {
+        Err(TOO_OLD.to_string())
     }
 }
 
-impl Drop for PrivateFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// The names of the MCP servers in the user config, which OpenCode starts
-/// with each session. The resolved config contains secrets: only the names
-/// are kept. Its output goes to a private temp file, because OpenCode cuts
-/// piped output at 64 KiB.
-fn user_mcp_servers(program: &str, path: &str) -> Result<Vec<String>, String> {
-    let (output, file) = PrivateFile::create()?;
-    let mut child = no_window_cmd(program)
-        .args(["debug", "config", "--pure"])
-        .env("PATH", path)
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .stdout(file)
-        .stderr(Stdio::null())
-        .spawn_tree()
-        .map_err(|e| format!("Failed to start {TOOL}: {e}"))?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            result => {
-                kill_tree(&mut child);
-                return Err(match result {
-                    Err(e) => format!("Failed to run {TOOL}: {e}"),
-                    Ok(_) => format!("{TOOL} did not show its config in time."),
-                });
-            }
-        }
-    };
-    if !status.success() {
-        return Err(format!("{TOOL} could not show its config."));
-    }
-    let config = std::fs::read_to_string(&output.0)
-        .map_err(|e| format!("Failed to read the {TOOL} config: {e}"))?;
-    mcp_server_names(&config)
-}
-
-/// `opencode acp` without external plugins, with the Itch config (see
-/// `config_content`) and a session database in memory (no session history
-/// on disk).
-fn acp_command(program: &str, path: &str, mcp_servers: &[String], system_prompt: &str) -> Command {
+/// `opencode acp` with the Itch config (see `config_content`) and a session
+/// database in memory (no session history on disk).
+fn acp_command(
+    program: &str,
+    path: &str,
+    system_prompt: &str,
+    tools: Option<ToolAccess>,
+) -> Command {
     let mut command = no_window_cmd(program);
     command
-        .args(["acp", "--pure"])
+        .arg("acp")
         .env("PATH", path)
         .env(
             "OPENCODE_CONFIG_CONTENT",
-            config_content(mcp_servers, system_prompt),
+            config_content(system_prompt, tools),
         )
         .env("OPENCODE_DB", ":memory:")
         // Keeps `~/.claude/CLAUDE.md` out of the system prompt.
-        .env("OPENCODE_DISABLE_CLAUDE_CODE", "1");
+        .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
+        // Keeps the AGENTS.md of the notes folder out, as with the other tools.
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1");
     command
 }
 
@@ -171,24 +152,105 @@ fn user_message(error: &str) -> String {
         .to_string()
 }
 
-/// Text of a `session/update` notification.
+/// A `session/update` notification that matters for a run.
 #[derive(Debug, PartialEq)]
-enum Chunk<'a> {
+enum Update<'a> {
     Answer(&'a str),
     Thought(&'a str),
+    ToolCall {
+        id: &'a str,
+        name: &'a str,
+        input: Value,
+    },
+    /// The end of a tool call.
+    ToolResult {
+        id: &'a str,
+        output: String,
+        is_error: bool,
+    },
 }
 
-/// The answer or thinking text of a `session/update` notification. `None`
-/// for other updates, for example tool calls.
-fn text_chunk(params: &Value) -> Option<Chunk<'_>> {
+/// True when a tool call update has a non-empty input.
+fn has_input(update: &Value) -> bool {
+    matches!(&update["rawInput"], Value::Object(input) if !input.is_empty())
+}
+
+/// The tool call of a `tool_call` or `tool_call_update`: named by its kind,
+/// else its title. Without input, the title says what runs: OpenCode can
+/// send the input later.
+fn tool_call(update: &Value) -> Option<Update<'_>> {
+    let title = update["title"].as_str().unwrap_or_default();
+    let name = match update["kind"].as_str() {
+        Some(kind) => kind,
+        None if !title.is_empty() => title,
+        None => "tool",
+    };
+    let input = if has_input(update) {
+        update["rawInput"].clone()
+    } else {
+        json!({ "title": title })
+    };
+    Some(Update::ToolCall {
+        id: update["toolCallId"].as_str()?,
+        name,
+        input,
+    })
+}
+
+/// The answer or thinking text, or a tool call, of a `session/update`
+/// notification. `None` for other updates.
+fn session_update(params: &Value) -> Option<Update<'_>> {
     let update = &params["update"];
-    if update["content"]["type"] != "text" {
-        return None;
-    }
-    let text = update["content"]["text"].as_str()?;
     match update["sessionUpdate"].as_str()? {
-        "agent_message_chunk" => Some(Chunk::Answer(text)),
-        "agent_thought_chunk" => Some(Chunk::Thought(text)),
+        kind @ ("agent_message_chunk" | "agent_thought_chunk") => {
+            if update["content"]["type"] != "text" {
+                return None;
+            }
+            let text = update["content"]["text"].as_str()?;
+            Some(if kind == "agent_message_chunk" {
+                Update::Answer(text)
+            } else {
+                Update::Thought(text)
+            })
+        }
+        "tool_call" => tool_call(update),
+        "tool_call_update" => {
+            let is_error = match update["status"].as_str()? {
+                "completed" => false,
+                "failed" => true,
+                // The input can come later: then the call shows it. Without a
+                // kind, the call keeps its name (empty name).
+                _ if has_input(update) => {
+                    return Some(Update::ToolCall {
+                        id: update["toolCallId"].as_str()?,
+                        name: update["kind"].as_str().unwrap_or_default(),
+                        input: update["rawInput"].clone(),
+                    })
+                }
+                _ => return None,
+            };
+            let text: Vec<&str> = update["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["content"]["text"].as_str())
+                .collect();
+            let output = if text.is_empty() {
+                let raw = &update["rawOutput"];
+                raw.as_str()
+                    .or(raw["output"].as_str())
+                    .or(raw["error"].as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                text.join("\n")
+            };
+            Some(Update::ToolResult {
+                id: update["toolCallId"].as_str()?,
+                output,
+                is_error,
+            })
+        }
         _ => None,
     }
 }
@@ -304,7 +366,7 @@ fn parse_model(json: &str) -> Option<Model> {
 /// not tell its default model without a session, so there is no default.
 pub fn list_models(program: &str, path: &str) -> Result<ModelList, String> {
     let mut child = no_window_cmd(program)
-        .args(["models", "--verbose", "--pure"])
+        .args(["models", "--verbose"])
         .env("PATH", path)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
@@ -359,18 +421,24 @@ impl RpcHandler for Handler {
         if method != "session/update" {
             return;
         }
-        let (Some(chunk), Ok(mut shared)) = (text_chunk(params), self.0.lock()) else {
+        let (Some(update), Ok(mut shared)) = (session_update(params), self.0.lock()) else {
             return;
         };
-        match chunk {
-            Chunk::Answer(text) => shared.run.delta(text),
-            Chunk::Thought(text) => shared.run.reasoning(text),
+        match update {
+            Update::Answer(text) => shared.run.delta(text),
+            Update::Thought(text) => shared.run.reasoning(text),
+            Update::ToolCall { id, name, input } => shared.run.tool_call(id, name, input),
+            Update::ToolResult {
+                id,
+                output,
+                is_error,
+            } => shared.run.tool_result(id, &output, is_error),
         }
     }
 
     fn request(&mut self, method: &str, _params: &Value) -> Result<Value, String> {
         match method {
-            // Itch allows no tool use.
+            // Itch asks nothing: the agent rules allow or deny each tool.
             "session/request_permission" => Ok(json!({ "outcome": { "outcome": "cancelled" } })),
             _ => Err(format!("{method} is not supported.")),
         }
@@ -395,16 +463,19 @@ pub struct OpenCode {
     thinking: Option<ConfigOption>,
 }
 
-/// Starts OpenCode and opens a session with the Itch agent.
-pub fn start(program: &str, path: &str, system_prompt: &str) -> Result<OpenCode, String> {
-    // Without the names the MCP servers start too: slower, but it works.
-    let mcp_servers = user_mcp_servers(program, path).unwrap_or_default();
+/// Starts OpenCode and opens a session with the Itch agent, with the tools
+/// of `workspace` in its folder.
+pub fn start(
+    program: &str,
+    path: &str,
+    system_prompt: &str,
+    workspace: Option<&Workspace>,
+) -> Result<OpenCode, String> {
     let shared = Arc::new(Mutex::new(Shared::default()));
-    let mut rpc = Rpc::spawn(
-        TOOL,
-        acp_command(program, path, &mcp_servers, system_prompt),
-        Handler(Arc::clone(&shared)),
-    )?;
+    let cwd = working_dir(workspace);
+    let mut command = acp_command(program, path, system_prompt, workspace.map(|w| w.access));
+    command.current_dir(&cwd);
+    let mut rpc = Rpc::spawn(TOOL, command, Handler(Arc::clone(&shared)))?;
     let initialize = json!({
         "protocolVersion": 1,
         "clientCapabilities": {
@@ -412,9 +483,11 @@ pub fn start(program: &str, path: &str, system_prompt: &str) -> Result<OpenCode,
             "terminal": false,
         },
     });
-    rpc.call("initialize", initialize, START_TIMEOUT)
+    let initialized = rpc
+        .call("initialize", initialize, START_TIMEOUT)
         .map_err(|e| user_message(&e))?;
-    let new_session = json!({ "cwd": std::env::temp_dir(), "mcpServers": [] });
+    check_version(&initialized)?;
+    let new_session = json!({ "cwd": cwd, "mcpServers": [] });
     let session = rpc
         .call("session/new", new_session, START_TIMEOUT)
         .map_err(|e| user_message(&e))?;
@@ -589,44 +662,144 @@ mod tests {
 
     #[test]
     fn config_defines_a_tool_free_agent_with_the_system_prompt() {
-        let config = value(&config_content(&[], "Be brief."));
-        let agent = &config["agent"][AGENT];
-        assert_eq!(agent["prompt"], "Be brief.");
+        let config = value(&config_content("Be brief.", None));
+        let agent = &config["agents"][AGENT];
+        assert_eq!(agent["system"], "Be brief.");
         assert_eq!(agent["mode"], "primary");
-        assert_eq!(agent["permission"], json!({ "*": "deny" }));
-        assert_eq!(config["agent"]["title"], json!({ "disable": true }));
-        assert_eq!(config["mcp"], json!({}));
+        assert_eq!(agent["permissions"], json!([rule("*", "deny")]));
+        assert_eq!(config["agents"]["title"], json!({ "disabled": true }));
     }
 
     #[test]
-    fn config_turns_off_the_given_mcp_servers() {
-        let config = value(&config_content(
-            &["one".to_string(), "my server".to_string()],
-            SYSTEM_PROMPT,
-        ));
+    fn config_denies_mcp_servers_skills_and_plugins() {
         assert_eq!(
-            config["mcp"],
-            json!({ "one": { "enabled": false }, "my server": { "enabled": false } })
+            value(&config_content("p", None))["policies"],
+            json!([
+                rule("mcp.use", "deny"),
+                rule("skill.use", "deny"),
+                rule("plugin.use", "deny")
+            ])
         );
     }
 
     #[test]
-    fn reads_the_mcp_server_names_of_the_resolved_config() {
-        let config = r#"{"$schema":"https://opencode.ai/config.json","mcp":{"local-one":{"type":"local","command":["node","x.js"],"environment":{"API_KEY":"secret"}},"remote-two":{"type":"remote","url":"https://example.com/mcp"}},"agent":{}}"#;
+    fn needs_opencode_2_2_3_or_later() {
+        let info =
+            |version: &str| json!({ "agentInfo": { "name": "OpenCode", "version": version } });
+        assert_eq!(check_version(&info("2.2.3")), Ok(()));
+        assert_eq!(check_version(&info("2.10.0")), Ok(()));
+        assert_eq!(check_version(&info("3.0.0-beta.1")), Ok(()));
+        assert_eq!(check_version(&info("2.2.2")), Err(TOO_OLD.to_string()));
+        assert_eq!(check_version(&info("1.14.0")), Err(TOO_OLD.to_string()));
         assert_eq!(
-            mcp_server_names(config),
-            Ok(vec!["local-one".to_string(), "remote-two".to_string()])
+            check_version(&json!({ "protocolVersion": 1 })),
+            Err(TOO_OLD.to_string())
         );
-        assert_eq!(mcp_server_names(r#"{"agent":{}}"#), Ok(vec![]));
-        assert!(mcp_server_names(r#"{"mcp":{"cut"#).is_err());
     }
 
     #[test]
-    fn acp_command_runs_without_plugins_history_or_claude_files() {
-        let servers = ["one".to_string()];
-        let command = acp_command("opencode", "/bin", &servers, SYSTEM_PROMPT);
+    fn chat_tools_allow_reading_and_only_with_write_access_editing() {
+        let permissions = |access| {
+            value(&config_content("p", Some(access)))["agents"][AGENT]["permissions"].clone()
+        };
+        let read = vec![
+            rule("*", "deny"),
+            rule("read", "allow"),
+            rule("glob", "allow"),
+            rule("grep", "allow"),
+        ];
+        assert_eq!(permissions(ToolAccess::Read), json!(read));
+        let mut write = read.clone();
+        // No changes in hidden files and folders, such as .git.
+        write.extend([
+            rule("edit", "allow"),
+            json!({ "action": "edit", "resource": ".*", "effect": "deny" }),
+            json!({ "action": "edit", "resource": "*/.*", "effect": "deny" }),
+        ]);
+        assert_eq!(permissions(ToolAccess::Write), json!(write));
+    }
+
+    #[test]
+    fn reads_tool_calls_and_their_results() {
+        let call = value(
+            r#"{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"read","kind":"read","status":"pending","rawInput":{"filePath":"/n/plan.md"}}}"#,
+        );
+        assert_eq!(
+            session_update(&call),
+            Some(Update::ToolCall {
+                id: "call_1",
+                name: "read",
+                input: json!({ "filePath": "/n/plan.md" }),
+            })
+        );
+        let done = value(
+            r##"{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"# Plan"}}]}}"##,
+        );
+        assert_eq!(
+            session_update(&done),
+            Some(Update::ToolResult {
+                id: "call_1",
+                output: "# Plan".to_string(),
+                is_error: false,
+            })
+        );
+        let running = value(
+            r#"{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress"}}"#,
+        );
+        assert_eq!(session_update(&running), None);
+        // OpenCode can send the input only in an update.
+        let late = value(
+            r#"{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress","kind":"read","title":"plan.md","rawInput":{"filePath":"/n/plan.md"}}}"#,
+        );
+        assert_eq!(
+            session_update(&late),
+            Some(Update::ToolCall {
+                id: "call_1",
+                name: "read",
+                input: json!({ "filePath": "/n/plan.md" }),
+            })
+        );
+        // Without a kind, the update keeps the name of the call (empty name).
+        let unnamed = value(
+            r#"{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress","title":"plan.md","rawInput":{"filePath":"/n/plan.md"}}}"#,
+        );
+        assert_eq!(
+            session_update(&unnamed),
+            Some(Update::ToolCall {
+                id: "call_1",
+                name: "",
+                input: json!({ "filePath": "/n/plan.md" }),
+            })
+        );
+        let plain = value(
+            r#"{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","status":"completed","rawOutput":"3 files"}}"#,
+        );
+        assert_eq!(
+            session_update(&plain),
+            Some(Update::ToolResult {
+                id: "call_3",
+                output: "3 files".to_string(),
+                is_error: false,
+            })
+        );
+        let failed = value(
+            r#"{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"failed","rawOutput":{"error":"denied"}}}"#,
+        );
+        assert_eq!(
+            session_update(&failed),
+            Some(Update::ToolResult {
+                id: "call_2",
+                output: "denied".to_string(),
+                is_error: true,
+            })
+        );
+    }
+
+    #[test]
+    fn acp_command_runs_without_history_or_claude_files() {
+        let command = acp_command("opencode", "/bin", SYSTEM_PROMPT, None);
         let args: Vec<_> = command.get_args().collect();
-        assert_eq!(args, ["acp", "--pure"]);
+        assert_eq!(args, ["acp"]);
         let env: Vec<(String, String)> = command
             .get_envs()
             .map(|(k, v)| {
@@ -640,9 +813,10 @@ mod tests {
             ("PATH", "/bin".to_string()),
             ("OPENCODE_DB", ":memory:".to_string()),
             ("OPENCODE_DISABLE_CLAUDE_CODE", "1".to_string()),
+            ("OPENCODE_DISABLE_PROJECT_CONFIG", "1".to_string()),
             (
                 "OPENCODE_CONFIG_CONTENT",
-                config_content(&servers, SYSTEM_PROMPT),
+                config_content(SYSTEM_PROMPT, None),
             ),
         ] {
             assert!(
@@ -673,15 +847,15 @@ mod tests {
         let chunk = value(
             r#"{"sessionId":"ses_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"msg_16abe7ad0001kzf2MPfopr48NO","content":{"type":"text","text":"Hi"}}}"#,
         );
-        assert_eq!(text_chunk(&chunk), Some(Chunk::Answer("Hi")));
+        assert_eq!(session_update(&chunk), Some(Update::Answer("Hi")));
         let thought = value(
             r#"{"sessionId":"ses_1","update":{"sessionUpdate":"agent_thought_chunk","messageId":"prt_16abf5236001ORMyFyIHwmL4lM","content":{"type":"text","text":"Okay"}}}"#,
         );
-        assert_eq!(text_chunk(&thought), Some(Chunk::Thought("Okay")));
+        assert_eq!(session_update(&thought), Some(Update::Thought("Okay")));
         let commands = value(
             r#"{"sessionId":"ses_1","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}"#,
         );
-        assert_eq!(text_chunk(&commands), None);
+        assert_eq!(session_update(&commands), None);
     }
 
     #[test]
@@ -784,7 +958,7 @@ openrouter/~anthropic/claude-sonnet-latest
             output.path.display()
         ));
         let list = list_models(&program, &get_expanded_path()).unwrap();
-        assert_eq!(log.read().trim(), "models --verbose --pure");
+        assert_eq!(log.read().trim(), "models --verbose");
         assert_eq!(list.models.len(), 2);
         assert_eq!(list.default_model, None);
         assert_eq!(list.default_thinking, None);
@@ -812,11 +986,7 @@ openrouter/~anthropic/claude-sonnet-latest
         log: &crate::ai::test_support::TempFile,
     ) -> (crate::ai::test_support::TempFile, String) {
         crate::ai::test_support::fake_tool(&format!(
-            r#"if [ "$*" = "debug config --pure" ]; then
-printf '%s\n' '{{"mcp":{{"one":{{"type":"local","command":["x"],"environment":{{"KEY":"secret"}}}},"two":{{"type":"remote","url":"u"}}}}}}'
-exit 0
-fi
-printf 'config %s\n' "$OPENCODE_CONFIG_CONTENT" >> '{log}'
+            r#"printf 'config %s\n' "$OPENCODE_CONFIG_CONTENT" >> '{log}'
 model=p/m1
 effort=
 reply() {{ printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}}"; }}
@@ -831,7 +1001,7 @@ printf '%s\n' "$line" >> '{log}'
 id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
 value=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
 case "$line" in
-*'"method":"initialize"'*) reply '{{"protocolVersion":1}}';;
+*'"method":"initialize"'*) reply '{{"protocolVersion":1,"agentInfo":{{"name":"OpenCode","version":"2.2.5"}}}}';;
 *'"method":"session/new"'*) reply '{{"sessionId":"ses_1","configOptions":[{{"id":"model","category":"model","currentValue":"p/m1","options":[]}},{{"id":"mode","category":"mode","currentValue":"build","options":[]}}]}}';;
 *'"configId":"mode"'*) mode=$value; options;;
 *'"configId":"model"'*)
@@ -891,7 +1061,7 @@ done"#,
     ) {
         let log = crate::ai::test_support::TempFile::new("opencode-log");
         let (script, program) = fake_opencode(&log);
-        let opencode = start(&program, &get_expanded_path(), SYSTEM_PROMPT).unwrap();
+        let opencode = start(&program, &get_expanded_path(), SYSTEM_PROMPT, None).unwrap();
         (log, script, opencode)
     }
 
@@ -910,12 +1080,7 @@ done"#,
         let text = log.read();
         let lines: Vec<&str> = text.lines().collect();
         let config = value(lines[0].strip_prefix("config ").unwrap());
-        // The user MCP servers do not start. Only their names are copied.
-        assert_eq!(
-            config["mcp"],
-            json!({ "one": { "enabled": false }, "two": { "enabled": false } })
-        );
-        assert!(!lines[0].contains("secret"));
+        assert_eq!(config["agents"][AGENT]["mode"], "primary");
         let first = value(lines[1]);
         assert_eq!(first["method"], "initialize");
         assert_eq!(first["params"]["clientCapabilities"]["terminal"], false);
@@ -1139,8 +1304,22 @@ done"#,
             "printf '\\033[91mError: \\033[0mConfiguration is invalid\\n' >&2; exit 1",
         );
         assert_eq!(
-            start(&program, &get_expanded_path(), SYSTEM_PROMPT).err(),
+            start(&program, &get_expanded_path(), SYSTEM_PROMPT, None).err(),
             Some("OpenCode stopped unexpectedly: Error: Configuration is invalid".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_refuses_an_old_opencode() {
+        let (_script, program) = crate::ai::test_support::fake_tool(
+            r#"read line; id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"OpenCode\",\"version\":\"1.14.0\"}}}"
+read line"#,
+        );
+        assert_eq!(
+            start(&program, &get_expanded_path(), SYSTEM_PROMPT, None).err(),
+            Some(TOO_OLD.to_string())
         );
     }
 
@@ -1180,7 +1359,7 @@ done"#,
         println!("test model: {listed:?}");
 
         let started = std::time::Instant::now();
-        let mut opencode = start(&program, &path, SYSTEM_PROMPT).unwrap();
+        let mut opencode = start(&program, &path, SYSTEM_PROMPT, None).unwrap();
         println!("started in {:?}", started.elapsed());
 
         let (sink, rx) = channel_sink();
@@ -1202,6 +1381,7 @@ done"#,
             model: Some(model),
             read_only: false,
             kind: crate::ai::SessionKind::Inline,
+            tools: None,
         };
         let (sink, rx) = channel_sink();
         opencode.prompt(&first, sink).unwrap();

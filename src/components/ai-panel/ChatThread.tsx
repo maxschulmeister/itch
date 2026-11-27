@@ -158,6 +158,66 @@ function Reasoning({ text, running }: { text: string; running: boolean }) {
   );
 }
 
+/** Tool arguments that say what a tool call works on, by priority. */
+const DETAIL_KEYS = ["path", "file_path", "filePath", "command", "query", "pattern", "paths", "title"];
+
+/** What a tool call works on: a path, a command or a query. */
+function toolDetail(args: Record<string, unknown>, folder: string | null): string {
+  const key = DETAIL_KEYS.find((k) => {
+    const value = args[k];
+    return (typeof value === "string" || Array.isArray(value)) && value.length > 0;
+  });
+  const value = key === undefined ? undefined : args[key];
+  const text = Array.isArray(value) ? value.join(", ") : typeof value === "string" ? value : "";
+  if (!folder) return text;
+  // Paths in the notes folder show without the folder, also on Windows.
+  const base = folder.replace(/[\\/]+$/, "");
+  return text.split(`${base}/`).join("").split(`${base}\\`).join("");
+}
+
+/** One tool call of the agent: a short line, and its output on click. */
+const ToolCall = memo(function ToolCall({
+  name,
+  args,
+  result,
+  isError,
+  running,
+}: {
+  name: string;
+  args: Record<string, unknown>;
+  result: string | undefined;
+  isError: boolean;
+  running: boolean;
+}) {
+  const { notesFolder } = useNotesData();
+  const [open, setOpen] = useState(false);
+  const detail = toolDetail(args, notesFolder);
+  const state = running ? "running" : result === undefined ? "stopped" : isError ? "failed" : "done";
+  return (
+    <div className="my-1 text-xs text-text-muted">
+      <button
+        type="button"
+        aria-expanded={open}
+        disabled={!result}
+        onClick={() => setOpen(!open)}
+        className="flex max-w-full items-center gap-1 rounded hover:text-text cursor-pointer disabled:cursor-default"
+      >
+        <ChevronRightIcon className={cn("w-3 h-3 shrink-0 transition-transform", open && "rotate-90", !result && "invisible")} />
+        <span className="shrink-0 font-medium">{name}</span>
+        <span className="min-w-0 truncate font-mono">{detail}</span>
+        <span className={cn("shrink-0", state === "failed" && "text-red-600 dark:text-red-400")}>
+          {state === "running" ? "…" : state === "failed" ? "failed" : state === "stopped" ? "stopped" : ""}
+        </span>
+      </button>
+      {open && result && (
+        <pre className="mt-1 ml-4 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-bg-muted p-1.5 font-mono text-[11px]">
+          {result}
+        </pre>
+      )}
+    </div>
+  );
+});
+
 function AssistantMessage() {
   return (
     <MessagePrimitive.Root className="group flex flex-col gap-1">
@@ -167,6 +227,17 @@ function AssistantMessage() {
             if (part.type === "text") return <MarkdownText />;
             if (part.type === "reasoning") {
               return <Reasoning text={part.text} running={part.status.type === "running"} />;
+            }
+            if (part.type === "tool-call") {
+              return (
+                <ToolCall
+                  name={part.toolName}
+                  args={part.args}
+                  result={typeof part.result === "string" ? part.result : undefined}
+                  isError={!!part.isError}
+                  running={part.status.type === "running"}
+                />
+              );
             }
             return null;
           }}

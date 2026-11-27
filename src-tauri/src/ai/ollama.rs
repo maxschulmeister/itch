@@ -1,9 +1,12 @@
 //! The Ollama backend: the Ollama HTTP API (`POST /api/chat`, streaming).
 //! Ollama keeps no conversation, so the history lives here.
 
-use super::{build_prompt, AiEvent, Conversation, Model, ModelList, PromptRequest, Sink};
+use super::{
+    build_prompt, note_tools, AiEvent, Conversation, Model, ModelList, PromptRequest, Sink,
+    Workspace,
+};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -173,10 +176,11 @@ fn check_status(
 /// One line of the `/api/chat` stream.
 #[derive(Debug, PartialEq)]
 enum Chunk {
-    /// Answer text, thinking text and the end mark.
+    /// Answer text, thinking text, tool calls and the end mark.
     Message {
         content: String,
         thinking: String,
+        tool_calls: Vec<Value>,
         done: bool,
     },
     Error(String),
@@ -200,6 +204,10 @@ fn parse_chunk(line: &str) -> Chunk {
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
+            tool_calls: value["message"]["tool_calls"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
             done,
         },
         _ => Chunk::Other,
@@ -273,6 +281,8 @@ struct State {
     model: Option<String>,
     /// The `think` field. `None` uses the model default.
     think: Option<Value>,
+    /// The model that said it does not support tools.
+    no_tools_model: Option<String>,
     run: Option<ActiveRun>,
 }
 
@@ -303,19 +313,22 @@ impl State {
     }
 }
 
-/// One popover conversation with Ollama. Each prompt sends the full history
-/// to `/api/chat` on a stream thread.
+/// One conversation with Ollama. Each prompt sends the full history to
+/// `/api/chat` on a stream thread. With a workspace, the model can call the
+/// note tools, which Itch runs.
 pub struct OllamaChat {
     server: Server,
     system_prompt: String,
+    workspace: Option<Workspace>,
     state: Arc<Mutex<State>>,
 }
 
 impl OllamaChat {
-    fn new(server: Server, system_prompt: &str) -> Self {
+    fn new(server: Server, system_prompt: &str, workspace: Option<Workspace>) -> Self {
         Self {
             server,
             system_prompt: system_prompt.to_string(),
+            workspace,
             state: Arc::default(),
         }
     }
@@ -336,9 +349,18 @@ fn current_run<'a>(state: &'a mut State, cancel: &AtomicBool) -> Option<&'a mut 
     }
 }
 
-/// Runs one chat request and ends the run, unless it was cancelled.
-fn run_chat(server: Server, mut body: Value, state: Arc<Mutex<State>>, cancel: Arc<AtomicBool>) {
-    let result = stream_chat(&server, &mut body, &state, &cancel);
+/// The most model calls in one turn with tools.
+const MAX_TOOL_STEPS: usize = 8;
+
+/// Runs one chat turn and ends the run, unless it was cancelled.
+fn run_chat(
+    server: Server,
+    mut body: Value,
+    state: Arc<Mutex<State>>,
+    cancel: Arc<AtomicBool>,
+    workspace: Option<Workspace>,
+) {
+    let result = stream_chat(&server, &mut body, &state, &cancel, workspace.as_ref());
     let Ok(mut state) = state.lock() else { return };
     if cancel.load(Ordering::SeqCst) {
         return;
@@ -349,14 +371,15 @@ fn run_chat(server: Server, mut body: Value, state: Arc<Mutex<State>>, cancel: A
     }
 }
 
-/// Sends the chat request and streams the answer until `done`. Returns early
-/// when the run is cancelled; dropping the response closes the connection,
-/// which stops Ollama.
+/// Runs one chat turn: model calls, and the note tools that the model asks
+/// for, until the model answers without a tool call. A model without tool
+/// support answers without tools. Returns early when the run is cancelled.
 fn stream_chat(
     server: &Server,
     body: &mut Value,
     state: &Mutex<State>,
     cancel: &AtomicBool,
+    workspace: Option<&Workspace>,
 ) -> Result<(), String> {
     if body["model"].is_null() {
         let model = server.model_names()?.into_iter().next().ok_or(NO_MODELS)?;
@@ -367,18 +390,97 @@ fn stream_chat(
         state.model = Some(model.clone());
         body["model"] = Value::String(model);
     }
+    // Sends `event` for the current run. False when the run was cancelled.
+    let send = |event: AiEvent| -> Result<bool, String> {
+        let mut state = state.lock().map_err(|_| "Ollama session is broken.")?;
+        Ok(current_run(&mut state, cancel)
+            .map(|run| (run.sink)(event))
+            .is_some())
+    };
+    let mut calls = 0;
+    for step in 1..=MAX_TOOL_STEPS {
+        // The last call has no tools: the model must answer with text.
+        if step == MAX_TOOL_STEPS {
+            body.as_object_mut().map(|b| b.remove("tools"));
+        }
+        let answer = match stream_step(server, body, state, cancel) {
+            Err(error)
+                if body.get("tools").is_some() && error.contains("does not support tools") =>
+            {
+                body.as_object_mut().map(|b| b.remove("tools"));
+                state
+                    .lock()
+                    .map_err(|_| "Ollama session is broken.")?
+                    .no_tools_model = body["model"].as_str().map(str::to_string);
+                stream_step(server, body, state, cancel)?
+            }
+            other => other?,
+        };
+        let (Some((text, tool_calls)), Some(workspace)) = (answer, workspace) else {
+            return Ok(());
+        };
+        // Without tools in the request, tool calls do not run.
+        if tool_calls.is_empty() || body.get("tools").is_none() {
+            return Ok(());
+        }
+        let mut results = Vec::new();
+        for call in &tool_calls {
+            let name = call["function"]["name"].as_str().unwrap_or_default();
+            let args = match &call["function"]["arguments"] {
+                Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+                args => args.clone(),
+            };
+            calls += 1;
+            let id = format!("ollama-tool-{calls}");
+            if !send(AiEvent::ToolCall {
+                id: id.clone(),
+                name: name.to_string(),
+                input: args.clone(),
+            })? {
+                return Ok(());
+            }
+            let (output, is_error) = match note_tools::run(workspace, name, &args) {
+                Ok(output) => (output, false),
+                Err(error) => (error, true),
+            };
+            if !send(AiEvent::tool_result(&id, &output, is_error))? {
+                return Ok(());
+            }
+            results.push(json!({ "role": "tool", "content": output, "tool_name": name }));
+        }
+        let messages = body["messages"]
+            .as_array_mut()
+            .ok_or("Ollama session is broken.")?;
+        messages.push(json!({ "role": "assistant", "content": text, "tool_calls": tool_calls }));
+        messages.extend(results);
+    }
+    Ok(())
+}
+
+/// Sends one model call and streams the answer until `done`. Returns the text
+/// and the tool calls of the call, or `None` when the run was cancelled;
+/// dropping the response closes the connection, which stops Ollama.
+fn stream_step(
+    server: &Server,
+    body: &Value,
+    state: &Mutex<State>,
+    cancel: &AtomicBool,
+) -> Result<Option<(String, Vec<Value>)>, String> {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
     let response = server.post("/api/chat", body, None)?;
     // Split on LF only: JSON strings can contain U+2028/U+2029.
     for line in BufReader::new(response.into_body().into_reader()).split(b'\n') {
         let line = line.map_err(|e| format!("Failed to read the Ollama answer: {e}"))?;
         let mut state = state.lock().map_err(|_| "Ollama session is broken.")?;
         let Some(run) = current_run(&mut state, cancel) else {
-            return Ok(());
+            return Ok(None);
         };
         match parse_chunk(&String::from_utf8_lossy(&line)) {
             Chunk::Message {
                 content,
                 thinking,
+                tool_calls: calls,
                 done,
             } => {
                 if !thinking.is_empty() {
@@ -386,10 +488,12 @@ fn stream_chat(
                 }
                 if !content.is_empty() {
                     run.text.push_str(&content);
+                    text.push_str(&content);
                     (run.sink)(AiEvent::Delta { text: content });
                 }
+                tool_calls.extend(calls);
                 if done {
-                    return Ok(());
+                    return Ok(Some((text, tool_calls)));
                 }
             }
             Chunk::Error(error) => return Err(format!("Ollama: {error}")),
@@ -428,6 +532,11 @@ impl Conversation for OllamaChat {
             "messages": messages,
             "stream": true,
         });
+        if let Some(workspace) = &self.workspace {
+            if state.model.is_none() || state.no_tools_model != state.model {
+                body["tools"] = note_tools::definitions(workspace.access);
+            }
+        }
         if let Some(think) = &state.think {
             body["think"] = think.clone();
         }
@@ -440,7 +549,8 @@ impl Conversation for OllamaChat {
         });
         drop(state);
         let (server, shared) = (self.server.clone(), Arc::clone(&self.state));
-        std::thread::spawn(move || run_chat(server, body, shared, cancel));
+        let workspace = self.workspace.clone();
+        std::thread::spawn(move || run_chat(server, body, shared, cancel, workspace));
         Ok(())
     }
 
@@ -497,10 +607,12 @@ pub fn start(
     _program: &str,
     _path: &str,
     system_prompt: &str,
+    workspace: Option<&Workspace>,
 ) -> Result<Box<dyn Conversation>, String> {
     Ok(Box::new(OllamaChat::new(
         Server::from_env()?,
         system_prompt,
+        workspace.cloned(),
     )))
 }
 
@@ -512,8 +624,8 @@ pub fn list_models(_program: &str, _path: &str) -> Result<ModelList, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::test_support::{channel_sink, collect_run, request};
-    use crate::ai::SYSTEM_PROMPT;
+    use crate::ai::test_support::{channel_sink, collect_events, collect_run, request};
+    use crate::ai::{ToolAccess, SYSTEM_PROMPT};
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -579,7 +691,7 @@ mod tests {
         }
 
         fn chat(&self) -> OllamaChat {
-            OllamaChat::new(self.server.clone(), SYSTEM_PROMPT)
+            OllamaChat::new(self.server.clone(), SYSTEM_PROMPT, None)
         }
     }
 
@@ -742,6 +854,7 @@ mod tests {
             Chunk::Message {
                 content: "?".to_string(),
                 thinking: String::new(),
+                tool_calls: vec![],
                 done: false
             }
         );
@@ -751,6 +864,7 @@ mod tests {
             Chunk::Message {
                 content: String::new(),
                 thinking: "Okay".to_string(),
+                tool_calls: vec![],
                 done: false
             }
         );
@@ -760,6 +874,7 @@ mod tests {
             Chunk::Message {
                 content: String::new(),
                 thinking: String::new(),
+                tool_calls: vec![],
                 done: true
             }
         );
@@ -805,6 +920,166 @@ mod tests {
         assert_eq!(think_value("high"), json!("high"));
     }
 
+    fn tool_call_chunk(name: &str, args: Value) -> String {
+        json!({"model":"m","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":name,"arguments":args}}]},"done":false}).to_string()
+    }
+
+    fn notes_workspace(name: &str) -> (crate::ai::test_support::TempFile, Workspace) {
+        let temp = crate::ai::test_support::TempFile::new(&format!("ollama-{name}"));
+        let folder = temp.path.join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Plan.md"), "Ship the panel.").unwrap();
+        (
+            temp,
+            Workspace {
+                folder,
+                access: ToolAccess::Read,
+            },
+        )
+    }
+
+    #[test]
+    fn chat_tools_run_in_a_loop_until_the_model_answers() {
+        let server = FakeServer::start(|target, body| match target {
+            "GET /api/tags" => tags(&["llama3.2"]),
+            _ if body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool") =>
+            {
+                Reply::Stream(vec![delta("It says ship."), done()])
+            }
+            _ => Reply::Stream(vec![
+                delta("Let me read it. "),
+                tool_call_chunk("read_note", json!({ "path": "Plan.md" })),
+                done(),
+            ]),
+        });
+        let (_temp, workspace) = notes_workspace("loop");
+        let mut chat = OllamaChat::new(server.server.clone(), "Be brief.", Some(workspace));
+        let (sink, rx) = channel_sink();
+        chat.prompt(&request(None), sink).unwrap();
+        let events = collect_events(&rx, Duration::from_secs(10));
+        let tool_call = events.iter().find_map(|e| match e {
+            AiEvent::ToolCall { id, name, input } => {
+                Some((id.clone(), name.clone(), input.clone()))
+            }
+            _ => None,
+        });
+        let (id, name, input) = tool_call.expect("a tool call");
+        assert_eq!(
+            (name.as_str(), input),
+            ("read_note", json!({ "path": "Plan.md" }))
+        );
+        assert!(events.contains(&AiEvent::ToolResult {
+            id,
+            output: "Ship the panel.".to_string(),
+            is_error: false,
+        }));
+        assert_eq!(
+            events.last(),
+            Some(&done_event("Let me read it. It says ship.", false))
+        );
+        let bodies = server.chat_bodies();
+        assert_eq!(bodies.len(), 2);
+        let names: Vec<_> = bodies[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                json!("list_notes"),
+                json!("read_note"),
+                json!("search_notes")
+            ]
+        );
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+        assert_eq!(messages[3]["content"], "Ship the panel.");
+        assert_eq!(messages[3]["tool_name"], "read_note");
+    }
+
+    #[test]
+    fn a_model_without_tools_answers_without_them() {
+        let server = FakeServer::start(|target, body| match target {
+            "GET /api/tags" => tags(&["gemma"]),
+            _ if body.get("tools").is_some() => Reply::Json(
+                400,
+                json!({ "error": "registry.ollama.ai/library/gemma does not support tools" })
+                    .to_string(),
+            ),
+            _ => Reply::Stream(vec![delta("Plain."), done()]),
+        });
+        let (_temp, workspace) = notes_workspace("no-tools");
+        let mut chat = OllamaChat::new(server.server.clone(), "Be brief.", Some(workspace));
+        assert_eq!(
+            run(&mut chat, &request(None)).1,
+            done_event("Plain.", false)
+        );
+        // The next turn asks without tools at once.
+        run(&mut chat, &request(None));
+        let with_tools: Vec<bool> = server
+            .chat_bodies()
+            .iter()
+            .map(|b| b.get("tools").is_some())
+            .collect();
+        assert_eq!(with_tools, [true, false, false]);
+    }
+
+    #[test]
+    fn tool_calls_without_tools_in_the_request_do_not_run() {
+        let server = FakeServer::start(|target, body| match target {
+            "GET /api/tags" => tags(&["gemma"]),
+            _ if body.get("tools").is_some() => Reply::Json(
+                400,
+                json!({ "error": "gemma does not support tools" }).to_string(),
+            ),
+            _ => Reply::Stream(vec![
+                delta("Done."),
+                tool_call_chunk("write_note", json!({ "path": "New.md", "content": "x" })),
+                done(),
+            ]),
+        });
+        let (_temp, mut workspace) = notes_workspace("no-tools-in-request");
+        workspace.access = ToolAccess::Write;
+        let folder = workspace.folder.clone();
+        let mut chat = OllamaChat::new(server.server.clone(), "Be brief.", Some(workspace));
+        let (sink, rx) = channel_sink();
+        chat.prompt(&request(None), sink).unwrap();
+        let events = collect_events(&rx, Duration::from_secs(10));
+        assert_eq!(events.last(), Some(&done_event("Done.", false)));
+        assert!(!events.iter().any(|e| matches!(e, AiEvent::ToolCall { .. })));
+        assert!(!folder.join("New.md").exists());
+    }
+
+    #[test]
+    fn the_last_step_has_no_tools_so_the_model_answers() {
+        let server = FakeServer::start(|target, body| match target {
+            "GET /api/tags" => tags(&["llama3.2"]),
+            _ if body.get("tools").is_some() => {
+                Reply::Stream(vec![tool_call_chunk("list_notes", json!({})), done()])
+            }
+            _ => Reply::Stream(vec![delta("Summary."), done()]),
+        });
+        let (_temp, workspace) = notes_workspace("max-steps");
+        let mut chat = OllamaChat::new(server.server.clone(), "Be brief.", Some(workspace));
+        let (sink, rx) = channel_sink();
+        chat.prompt(&request(None), sink).unwrap();
+        let events = collect_events(&rx, Duration::from_secs(10));
+        assert_eq!(events.last(), Some(&done_event("Summary.", false)));
+        let bodies = server.chat_bodies();
+        assert_eq!(bodies.len(), MAX_TOOL_STEPS);
+        assert!(bodies[MAX_TOOL_STEPS - 1].get("tools").is_none());
+    }
+
     #[test]
     fn chat_streams_thinking_as_reasoning() {
         let server = hello_server();
@@ -826,7 +1101,7 @@ mod tests {
     #[test]
     fn chat_sends_the_system_prompt_of_the_session() {
         let server = hello_server();
-        let mut chat = OllamaChat::new(server.server.clone(), "Be brief.");
+        let mut chat = OllamaChat::new(server.server.clone(), "Be brief.", None);
         run(&mut chat, &request(None));
         assert_eq!(
             server.chat_bodies()[0]["messages"][0],
@@ -993,7 +1268,7 @@ mod tests {
     #[test]
     fn server_not_running_has_a_clear_message() {
         let server = closed_server();
-        let mut chat = OllamaChat::new(server.clone(), SYSTEM_PROMPT);
+        let mut chat = OllamaChat::new(server.clone(), SYSTEM_PROMPT, None);
         let req = PromptRequest {
             model: Some("m".to_string()),
             ..request(None)
@@ -1141,7 +1416,7 @@ mod tests {
         let model = std::env::var("OLLAMA_TEST_MODEL").unwrap_or_else(|_| "qwen3:0.6b".into());
         assert!(list.models.iter().any(|m| m.id == model));
 
-        let mut chat = start("ollama", "", SYSTEM_PROMPT).unwrap();
+        let mut chat = start("ollama", "", SYSTEM_PROMPT, None).unwrap();
         let (sink, rx) = channel_sink();
         let missing = PromptRequest {
             model: Some("nope-missing-model".to_string()),
@@ -1161,6 +1436,7 @@ mod tests {
             model: Some(model),
             read_only: false,
             kind: crate::ai::SessionKind::Inline,
+            tools: None,
         };
         let (sink, rx) = channel_sink();
         chat.prompt(&first, sink).unwrap();

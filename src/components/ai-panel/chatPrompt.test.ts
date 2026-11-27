@@ -3,20 +3,21 @@ import { buildChatPrompt, continuesSession, type ChatTurn } from "./chatPrompt";
 import { chatTitle } from "./chatThreadList";
 
 describe("continuesSession", () => {
-  const session = { provider: "pi" as const, seen: ["u1", "a1"] };
+  const session = { provider: "pi" as const, tools: "write" as const, seen: ["u1", "a1"] };
 
   it("continues when the messages extend what the tool has seen", () => {
-    expect(continuesSession(session, "pi", ["u1", "a1", "u2"])).toBe(true);
+    expect(continuesSession(session, "pi", "write", ["u1", "a1", "u2"])).toBe(true);
   });
 
   it("starts again after an edit or a retry", () => {
-    expect(continuesSession(session, "pi", ["u1", "a1-retry", "u2"])).toBe(false);
-    expect(continuesSession(session, "pi", ["u1b"])).toBe(false);
+    expect(continuesSession(session, "pi", "write", ["u1", "a1-retry", "u2"])).toBe(false);
+    expect(continuesSession(session, "pi", "write", ["u1b"])).toBe(false);
   });
 
-  it("starts again for another tool or without a session", () => {
-    expect(continuesSession(session, "claude", ["u1", "a1", "u2"])).toBe(false);
-    expect(continuesSession(undefined, "pi", ["u1"])).toBe(false);
+  it("starts again for another tool, other tool access, or without a session", () => {
+    expect(continuesSession(session, "claude", "write", ["u1", "a1", "u2"])).toBe(false);
+    expect(continuesSession(session, "pi", "read", ["u1", "a1", "u2"])).toBe(false);
+    expect(continuesSession(undefined, "pi", "write", ["u1"])).toBe(false);
   });
 });
 

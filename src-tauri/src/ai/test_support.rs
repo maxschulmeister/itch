@@ -15,6 +15,7 @@ pub fn request(selection: Option<&str>) -> PromptRequest {
         model: None,
         read_only: false,
         kind: SessionKind::Inline,
+        tools: None,
     }
 }
 
@@ -39,6 +40,19 @@ pub fn collect_run(rx: &Receiver<AiEvent>) -> (String, AiEvent) {
             AiEvent::Delta { text } => streamed.push_str(&text),
             AiEvent::Reasoning { .. } => {}
             end => return (streamed, end),
+        }
+    }
+}
+
+/// Collects all events of a run, until and with its last event.
+pub fn collect_events(rx: &Receiver<AiEvent>, timeout: Duration) -> Vec<AiEvent> {
+    let mut events = Vec::new();
+    loop {
+        let event = rx.recv_timeout(timeout).expect("run did not end");
+        let end = event.ends_run();
+        events.push(event);
+        if end {
+            return events;
         }
     }
 }

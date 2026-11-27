@@ -3,7 +3,8 @@
 
 use super::process::{JsonProcess, JsonWriter};
 use super::{
-    build_prompt, Conversation, Model, ModelList, PromptRequest, Run, Sink, SYSTEM_PROMPT,
+    build_prompt, Conversation, Model, ModelList, PromptRequest, Run, Sink, ToolAccess, Workspace,
+    SYSTEM_PROMPT,
 };
 use crate::no_window_cmd;
 use serde_json::{json, Value};
@@ -31,10 +32,26 @@ fn exit_message_for_user(message: String) -> String {
     }
 }
 
-/// Arguments for a text-only Claude Code without tools, user customizations
-/// (hooks, CLAUDE.md, plugins, MCP servers, skills) or saved sessions. Login
-/// and the model settings of the user still apply.
-pub fn build_args(system_prompt: &str) -> Vec<String> {
+/// Arguments for Claude Code without user customizations (hooks, CLAUDE.md,
+/// plugins, MCP servers, skills) or saved sessions. Login still applies.
+/// Without `tools` it has no tools, and the user settings files (model,
+/// `env`) still apply. Chat tools are file tools without Bash, edits need
+/// write access, and `--restricted` ignores the user settings files. Any
+/// other permission prompt is denied.
+pub fn build_args(system_prompt: &str, tools: Option<ToolAccess>) -> Vec<String> {
+    let tool_args: &[&str] = match tools {
+        None => &["--tools", ""],
+        // `--restricted`: the file tools stay in the working folder, and the
+        // user's permission rules do not apply.
+        Some(ToolAccess::Read) => &["--tools", "Read,Glob,Grep", "--restricted"],
+        Some(ToolAccess::Write) => &[
+            "--tools",
+            "Read,Glob,Grep,Edit,Write",
+            "--restricted",
+            "--permission-mode",
+            "acceptEdits",
+        ],
+    };
     [
         "-p",
         "--input-format",
@@ -43,8 +60,10 @@ pub fn build_args(system_prompt: &str) -> Vec<String> {
         "stream-json",
         "--include-partial-messages",
         "--verbose",
-        "--tools",
-        "",
+    ]
+    .iter()
+    .chain(tool_args)
+    .chain(&[
         "--safe-mode",
         "--strict-mcp-config",
         "--disable-slash-commands",
@@ -53,8 +72,7 @@ pub fn build_args(system_prompt: &str) -> Vec<String> {
         "--no-session-persistence",
         "--system-prompt",
         system_prompt,
-    ]
-    .iter()
+    ])
     .map(|arg| arg.to_string())
     .collect()
 }
@@ -64,6 +82,10 @@ pub fn build_args(system_prompt: &str) -> Vec<String> {
 enum Message {
     TextDelta(String),
     ThinkingDelta(String),
+    /// Tool calls of an assistant message: id, name and input.
+    ToolUses(Vec<(String, String, Value)>),
+    /// Tool results: tool call id, output and error flag.
+    ToolResults(Vec<(String, String, bool)>),
     /// The end of a turn: the final text (if any), or the error text.
     TurnEnd(Result<Option<String>, String>),
     /// The answer to one of our control requests: its data, or the error.
@@ -94,6 +116,48 @@ fn parse_message(value: &Value) -> Message {
                 _ => Message::Other,
             }
         }
+        Some("assistant") => {
+            let uses: Vec<_> = content_blocks(value, "tool_use")
+                .filter_map(|block| {
+                    Some((
+                        block["id"].as_str()?.to_string(),
+                        block["name"].as_str()?.to_string(),
+                        block["input"].clone(),
+                    ))
+                })
+                .collect();
+            if uses.is_empty() {
+                Message::Other
+            } else {
+                Message::ToolUses(uses)
+            }
+        }
+        Some("user") => {
+            let results: Vec<_> = content_blocks(value, "tool_result")
+                .filter_map(|block| {
+                    let output = match &block["content"] {
+                        Value::String(text) => text.clone(),
+                        content => content
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    };
+                    Some((
+                        block["tool_use_id"].as_str()?.to_string(),
+                        output,
+                        block["is_error"] == true,
+                    ))
+                })
+                .collect();
+            if results.is_empty() {
+                Message::Other
+            } else {
+                Message::ToolResults(results)
+            }
+        }
         Some("result") => Message::TurnEnd(parse_result(value)),
         Some("control_response") => {
             let response = &value["response"];
@@ -119,6 +183,15 @@ fn parse_message(value: &Value) -> Message {
         },
         _ => Message::Other,
     }
+}
+
+/// The content blocks of `kind` in an `assistant` or `user` message.
+fn content_blocks<'a>(value: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    value["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(move |block| block["type"] == kind)
 }
 
 /// Reads a `result` line. Error results without a text (for example after
@@ -196,6 +269,16 @@ impl Shared {
         match message {
             Message::TextDelta(text) => self.run.delta(&text),
             Message::ThinkingDelta(text) => self.run.reasoning(&text),
+            Message::ToolUses(uses) => {
+                for (id, name, input) in uses {
+                    self.run.tool_call(&id, &name, input);
+                }
+            }
+            Message::ToolResults(results) => {
+                for (id, output, is_error) in results {
+                    self.run.tool_result(&id, &output, is_error);
+                }
+            }
             // An interrupted turn ends with an error result: keep the streamed text.
             Message::TurnEnd(result) => match (std::mem::take(&mut self.aborting), result) {
                 (true, _) => self.run.finish(None, true),
@@ -235,12 +318,21 @@ pub struct ClaudeProcess {
 }
 
 impl ClaudeProcess {
-    pub fn spawn(program: &str, args: &[String], path_env: &str) -> Result<Self, String> {
+    /// Starts Claude Code, in `cwd` (the notes folder of chat tools) when set.
+    pub fn spawn(
+        program: &str,
+        args: &[String],
+        path_env: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let reader = Arc::clone(&shared);
         let exited = Arc::clone(&shared);
         let mut command = no_window_cmd(program);
         command.args(args).env("PATH", path_env);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         let process = JsonProcess::spawn(
             TOOL,
             command,
@@ -393,23 +485,25 @@ impl Conversation for ClaudeProcess {
     }
 }
 
-/// Starts a conversation with Claude Code.
+/// Starts a conversation with Claude Code, with the tools of `workspace`.
 pub fn start(
     program: &str,
     path_env: &str,
     system_prompt: &str,
+    workspace: Option<&Workspace>,
 ) -> Result<Box<dyn Conversation>, String> {
     Ok(Box::new(ClaudeProcess::spawn(
         program,
-        &build_args(system_prompt),
+        &build_args(system_prompt, workspace.map(|w| w.access)),
         path_env,
+        workspace.map(|w| w.folder.as_path()),
     )?))
 }
 
 /// Starts a short-lived Claude Code and asks it for its models with the
 /// `initialize` control request. This does not call the model.
 pub fn list_models(program: &str, path_env: &str) -> Result<ModelList, String> {
-    list_models_with(program, &build_args(SYSTEM_PROMPT), path_env)
+    list_models_with(program, &build_args(SYSTEM_PROMPT, None), path_env)
 }
 
 fn list_models_with(program: &str, args: &[String], path_env: &str) -> Result<ModelList, String> {
@@ -581,8 +675,64 @@ mod tests {
     }
 
     #[test]
+    fn chat_tools_get_file_tools_and_accept_edits_only_for_write() {
+        let value = |args: &[String], flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .map(|i| args[i + 1].clone())
+        };
+        let read = build_args("p", Some(ToolAccess::Read));
+        assert_eq!(value(&read, "--tools").as_deref(), Some("Read,Glob,Grep"));
+        assert_eq!(value(&read, "--permission-mode"), None);
+        let write = build_args("p", Some(ToolAccess::Write));
+        assert_eq!(
+            value(&write, "--tools").as_deref(),
+            Some("Read,Glob,Grep,Edit,Write")
+        );
+        assert_eq!(
+            value(&write, "--permission-mode").as_deref(),
+            Some("acceptEdits")
+        );
+        assert_eq!(
+            value(&write, "--permission-prompts").as_deref(),
+            Some("none")
+        );
+        // Tools stay in the working folder, without the user's rules.
+        assert!(read.iter().any(|a| a == "--restricted"));
+        assert!(write.iter().any(|a| a == "--restricted"));
+        assert!(!build_args("p", None).iter().any(|a| a == "--restricted"));
+    }
+
+    #[test]
+    fn parses_tool_uses_and_results() {
+        let tool_use = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me look."},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"/n/plan.md"}}]}}"#;
+        assert_eq!(
+            parse(tool_use),
+            Message::ToolUses(vec![(
+                "toolu_1".to_string(),
+                "Read".to_string(),
+                serde_json::json!({ "file_path": "/n/plan.md" })
+            )])
+        );
+        let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"1\t# Plan"}]}}"#;
+        assert_eq!(
+            parse(result),
+            Message::ToolResults(vec![(
+                "toolu_1".to_string(),
+                "1\t# Plan".to_string(),
+                false
+            )])
+        );
+        let blocks = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":[{"type":"text","text":"denied"}]}]}}"#;
+        assert_eq!(
+            parse(blocks),
+            Message::ToolResults(vec![("toolu_2".to_string(), "denied".to_string(), true)])
+        );
+    }
+
+    #[test]
     fn args_turn_off_tools_customizations_and_sessions() {
-        let args = build_args("Be brief.");
+        let args = build_args("Be brief.", None);
         let tools = args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(args[tools + 1], "");
         let prompts = args
@@ -609,7 +759,7 @@ mod tests {
     #[cfg(unix)]
     fn spawn_fake(script: &str) -> (crate::ai::test_support::TempFile, ClaudeProcess) {
         let (file, program) = crate::ai::test_support::fake_tool(script);
-        let process = ClaudeProcess::spawn(&program, &[], &get_expanded_path()).unwrap();
+        let process = ClaudeProcess::spawn(&program, &[], &get_expanded_path(), None).unwrap();
         (file, process)
     }
 
@@ -990,7 +1140,7 @@ sleep 30"#,
         assert!(list.models.iter().any(|m| m.id == "haiku"));
 
         let mut process =
-            ClaudeProcess::spawn(&program, &build_args(SYSTEM_PROMPT), &path).unwrap();
+            ClaudeProcess::spawn(&program, &build_args(SYSTEM_PROMPT, None), &path, None).unwrap();
         let (sink, rx) = channel_sink();
         let missing = PromptRequest {
             model: Some("nope".to_string()),
@@ -1010,6 +1160,7 @@ sleep 30"#,
             model: Some("haiku".to_string()),
             read_only: false,
             kind: crate::ai::SessionKind::Inline,
+            tools: None,
         };
         let (sink, rx) = channel_sink();
         process.prompt(&first, sink).unwrap();

@@ -1,9 +1,13 @@
 //! The Codex backend: one `codex app-server` child process per popover
 //! conversation. Codex speaks JSON-RPC 2.0 on stdin and stdout. Each
-//! conversation is one ephemeral, read-only thread without tools.
+//! conversation is one ephemeral thread. Inline sessions have no tools;
+//! chats get the shell in the notes folder, inside the Codex sandbox.
 
 use super::rpc::{Rpc, RpcHandler};
-use super::{build_prompt, Conversation, Model, ModelList, PromptRequest, Run, Sink};
+use super::{
+    build_prompt, working_dir, Conversation, Model, ModelList, PromptRequest, Run, Sink,
+    ToolAccess, Workspace,
+};
 use crate::no_window_cmd;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -31,6 +35,10 @@ const TOOL_FEATURES: [&str; 11] = [
     "browser_use",
 ];
 
+/// The tool features that chat tools keep: the shell reads, searches and
+/// (with a workspace-write sandbox) changes the notes.
+const SHELL_FEATURES: [&str; 2] = ["shell_tool", "unified_exec"];
+
 /// The Codex notifications that matter for one run.
 #[derive(Debug, PartialEq)]
 enum Event {
@@ -47,8 +55,51 @@ enum Event {
         item: String,
         text: String,
     },
+    /// A tool item started: a shell command, a file change, ...
+    ToolStarted {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolCompleted {
+        id: String,
+        output: String,
+        is_error: bool,
+    },
     TurnCompleted(TurnEnd),
     Other,
+}
+
+/// The tool name and input of a tool item. `None` for other items.
+fn tool_item(item: &Value) -> Option<(&'static str, Value)> {
+    match item["type"].as_str()? {
+        "commandExecution" => Some(("shell", json!({ "command": item["command"] }))),
+        "fileChange" => Some(("edit", json!({ "paths": change_paths(item) }))),
+        _ => None,
+    }
+}
+
+fn change_paths(item: &Value) -> Vec<&str> {
+    item["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|change| change["path"].as_str())
+        .collect()
+}
+
+/// The output and error flag of a completed tool item.
+fn tool_output(item: &Value) -> (String, bool) {
+    let failed =
+        item["status"] != "completed" || item["exitCode"].as_i64().is_some_and(|code| code != 0);
+    let output = match item["type"].as_str() {
+        Some("fileChange") => change_paths(item).join("\n"),
+        _ => item["aggregatedOutput"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    };
+    (output, failed)
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,9 +117,35 @@ fn answer_message(item: &Value) -> Option<&Value> {
 
 fn parse_event(method: &str, params: &Value) -> Event {
     match method {
-        "item/started" => answer_message(&params["item"])
-            .and_then(|item| item["id"].as_str())
-            .map_or(Event::Other, |id| Event::AnswerStarted(id.to_string())),
+        "item/started" => {
+            let item = &params["item"];
+            match (tool_item(item), item["id"].as_str()) {
+                (Some((name, input)), Some(id)) => Event::ToolStarted {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    input,
+                },
+                _ => answer_message(item)
+                    .and_then(|item| item["id"].as_str())
+                    .map_or(Event::Other, |id| Event::AnswerStarted(id.to_string())),
+            }
+        }
+        "item/completed"
+            if matches!(
+                params["item"]["type"].as_str(),
+                Some("commandExecution" | "fileChange")
+            ) =>
+        {
+            let item = &params["item"];
+            let (output, is_error) = tool_output(item);
+            item["id"]
+                .as_str()
+                .map_or(Event::Other, |id| Event::ToolCompleted {
+                    id: id.to_string(),
+                    output,
+                    is_error,
+                })
+        }
         "item/agentMessage/delta" => match (params["itemId"].as_str(), params["delta"].as_str()) {
             (Some(item), Some(text)) => Event::Delta {
                 item: item.to_string(),
@@ -137,16 +214,23 @@ fn answer_request(method: &str) -> Result<Value, String> {
 }
 
 /// The `thread/start` parameters. `config` is the `config/read` result.
-/// The thread keeps no history, runs read-only, never asks for approval,
-/// and has no tools: the tool features, web search and the MCP servers of
-/// the user config are off. It is a writing helper, not a coding session,
-/// so the user hooks and the `notify` program do not run.
-fn thread_params(config: &Value, system_prompt: &str) -> Value {
+/// The thread keeps no history, never asks for approval, and has no tools:
+/// the tool features, web search and the MCP servers of the user config are
+/// off. It is a writing helper, not a coding session, so the user hooks and
+/// the `notify` program do not run. Chat tools add the shell in the notes
+/// folder, with a read-only or a workspace-write sandbox.
+fn thread_params(config: &Value, system_prompt: &str, workspace: Option<&Workspace>) -> Value {
     let features: serde_json::Map<String, Value> = TOOL_FEATURES
         .iter()
+        .filter(|feature| workspace.is_none() || !SHELL_FEATURES.contains(feature))
         .chain(["hooks"].iter())
         .map(|feature| (feature.to_string(), Value::Bool(false)))
         .collect();
+    let sandbox = match workspace.map(|w| w.access) {
+        Some(ToolAccess::Write) => "workspace-write",
+        _ => "read-only",
+    };
+    let cwd = working_dir(workspace);
     let mcp_servers: serde_json::Map<String, Value> = config["mcp_servers"]
         .as_object()
         .into_iter()
@@ -154,8 +238,8 @@ fn thread_params(config: &Value, system_prompt: &str) -> Value {
         .map(|name| (name.clone(), json!({ "enabled": false })))
         .collect();
     json!({
-        "cwd": std::env::temp_dir(),
-        "sandbox": "read-only",
+        "cwd": cwd,
+        "sandbox": sandbox,
         "approvalPolicy": "never",
         "ephemeral": true,
         // Added to the Codex base instructions, which stay in place.
@@ -165,6 +249,16 @@ fn thread_params(config: &Value, system_prompt: &str) -> Value {
             "web_search": "disabled",
             "mcp_servers": mcp_servers,
             "notify": [],
+            // Writes only in the notes folder (the checkpoint covers it), and
+            // no network. The user config cannot add more.
+            "sandbox_workspace_write": {
+                "writable_roots": [],
+                "network_access": false,
+                "exclude_tmpdir_env_var": true,
+                "exclude_slash_tmp": true,
+            },
+            // No AGENTS.md from the notes folder, as with the other tools.
+            "project_doc_max_bytes": 0,
         },
     })
 }
@@ -281,6 +375,16 @@ impl RpcHandler for Handler {
                     TurnEnd::Failed(message) => state.run.fail(message),
                 }
             }
+            Event::ToolStarted { id, name, input } => {
+                // Reasoning after the tool call is a new part: no separator.
+                state.reasoning_item = None;
+                state.run.tool_call(&id, &name, input)
+            }
+            Event::ToolCompleted {
+                id,
+                output,
+                is_error,
+            } => state.run.tool_result(&id, &output, is_error),
             Event::Delta { .. } | Event::Other => {}
         }
     }
@@ -298,8 +402,13 @@ impl RpcHandler for Handler {
 }
 
 /// Starts `codex app-server`, does the handshake and reads the effective
-/// Codex config.
-fn connect(program: &str, path: &str, handler: Handler) -> Result<(Rpc, Value), String> {
+/// Codex config for `cwd`.
+fn connect(
+    program: &str,
+    path: &str,
+    cwd: &std::path::Path,
+    handler: Handler,
+) -> Result<(Rpc, Value), String> {
     let mut command = no_window_cmd(program);
     command.arg("app-server").env("PATH", path);
     let mut rpc = Rpc::spawn(TOOL, command, handler)?;
@@ -310,7 +419,6 @@ fn connect(program: &str, path: &str, handler: Handler) -> Result<(Rpc, Value), 
         REQUEST_TIMEOUT,
     )?;
     rpc.notify("initialized", json!({}))?;
-    let cwd = std::env::temp_dir();
     let mut config = rpc.call("config/read", json!({ "cwd": cwd }), REQUEST_TIMEOUT)?;
     Ok((rpc, config["config"].take()))
 }
@@ -330,26 +438,40 @@ pub struct CodexConversation {
     context_sent: bool,
 }
 
-/// Starts Codex and a new thread.
+/// Starts Codex and a new thread, with the tools of `workspace`.
 pub fn start(
     program: &str,
     path: &str,
     system_prompt: &str,
+    workspace: Option<&Workspace>,
 ) -> Result<Box<dyn Conversation>, String> {
-    Ok(Box::new(start_thread(program, path, system_prompt)?))
+    Ok(Box::new(start_thread(
+        program,
+        path,
+        system_prompt,
+        workspace,
+    )?))
 }
 
 fn start_thread(
     program: &str,
     path: &str,
     system_prompt: &str,
+    workspace: Option<&Workspace>,
 ) -> Result<CodexConversation, String> {
     let state = Arc::new(Mutex::new(RunState::default()));
-    let (mut rpc, config) = connect(program, path, Handler(Arc::clone(&state)))?;
+    // The config of the folder the thread works in, so that its MCP servers
+    // are known and turned off.
+    let (mut rpc, config) = connect(
+        program,
+        path,
+        &working_dir(workspace),
+        Handler(Arc::clone(&state)),
+    )?;
     let result = rpc
         .call(
             "thread/start",
-            thread_params(&config, system_prompt),
+            thread_params(&config, system_prompt, workspace),
             REQUEST_TIMEOUT,
         )
         .map_err(|e| format!("Codex could not start a conversation: {e}"))?;
@@ -375,7 +497,7 @@ fn start_thread(
 
 /// Starts a short-lived Codex and asks it for its models.
 pub fn list_models(program: &str, path: &str) -> Result<ModelList, String> {
-    let (mut rpc, config) = connect(program, path, Handler::default())?;
+    let (mut rpc, config) = connect(program, path, &std::env::temp_dir(), Handler::default())?;
     let mut entries = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_MODEL_PAGES {
@@ -555,6 +677,32 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_after_a_tool_call_starts_without_a_separator() {
+        let (sink, rx) = channel_sink();
+        let state = Arc::new(Mutex::new(RunState {
+            thread_id: "t1".to_string(),
+            ..RunState::default()
+        }));
+        state.lock().unwrap().run.start(TOOL, sink).unwrap();
+        let mut handler = Handler(Arc::clone(&state));
+        let reasoning = |item: &str| json!({ "threadId": "t1", "itemId": item, "delta": "x" });
+        handler.notification("item/reasoning/textDelta", &reasoning("rs_1"));
+        handler.notification(
+            "item/started",
+            &json!({ "threadId": "t1", "item": { "type": "commandExecution", "id": "c1", "command": "ls" } }),
+        );
+        handler.notification("item/reasoning/textDelta", &reasoning("rs_2"));
+        let reasoning: Vec<String> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                AiEvent::Reasoning { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, ["x", "x"]);
+    }
+
+    #[test]
     fn commentary_and_other_items_are_not_answers() {
         assert_eq!(event(COMMENTARY_STARTED), Event::Other);
         let commentary_done = COMMENTARY_STARTED.replace("item/started", "item/completed");
@@ -631,9 +779,84 @@ mod tests {
     }
 
     #[test]
+    fn chat_tools_get_the_shell_in_the_notes_folder_with_the_sandbox_of_the_access() {
+        let workspace = Workspace {
+            folder: std::path::PathBuf::from("/notes"),
+            access: ToolAccess::Read,
+        };
+        let read = thread_params(&json!({}), "p", Some(&workspace));
+        assert_eq!(read["cwd"], "/notes");
+        assert_eq!(read["sandbox"], "read-only");
+        assert_eq!(read["approvalPolicy"], "never");
+        let features = &read["config"]["features"];
+        assert_eq!(features["shell_tool"], Value::Null);
+        assert_eq!(features["unified_exec"], Value::Null);
+        assert_eq!(features["plugins"], false);
+        assert_eq!(read["config"]["web_search"], "disabled");
+        let write = Workspace {
+            access: ToolAccess::Write,
+            ..workspace
+        };
+        let write = thread_params(&json!({}), "p", Some(&write));
+        assert_eq!(write["sandbox"], "workspace-write");
+        // Writes only in the notes folder, and no network, whatever the user
+        // config says. No AGENTS.md from the notes folder.
+        assert_eq!(
+            write["config"]["sandbox_workspace_write"],
+            json!({
+                "writable_roots": [],
+                "network_access": false,
+                "exclude_tmpdir_env_var": true,
+                "exclude_slash_tmp": true,
+            })
+        );
+        assert_eq!(write["config"]["project_doc_max_bytes"], 0);
+    }
+
+    #[test]
+    fn parses_command_and_file_change_items_as_tool_calls() {
+        let started = r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"cat plan.md","cwd":"/n","status":"inProgress","commandActions":[]},"threadId":"t1","turnId":"u1"}}"#;
+        assert_eq!(
+            event(started),
+            Event::ToolStarted {
+                id: "c1".to_string(),
+                name: "shell".to_string(),
+                input: json!({ "command": "cat plan.md" }),
+            }
+        );
+        let done = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"cat plan.md","cwd":"/n","status":"completed","exitCode":1,"aggregatedOutput":"No such file","commandActions":[]},"threadId":"t1","turnId":"u1"}}"#;
+        assert_eq!(
+            event(done),
+            Event::ToolCompleted {
+                id: "c1".to_string(),
+                output: "No such file".to_string(),
+                is_error: true,
+            }
+        );
+        let patch = r#"{"method":"item/completed","params":{"item":{"type":"fileChange","id":"p1","status":"completed","changes":[{"path":"/n/plan.md","kind":{"type":"update"},"diff":""}]},"threadId":"t1","turnId":"u1"}}"#;
+        assert_eq!(
+            event(patch),
+            Event::ToolCompleted {
+                id: "p1".to_string(),
+                output: "/n/plan.md".to_string(),
+                is_error: false,
+            }
+        );
+        let patch_started = patch.replace("item/completed", "item/started");
+        assert_eq!(
+            event(&patch_started),
+            Event::ToolStarted {
+                id: "p1".to_string(),
+                name: "edit".to_string(),
+                input: json!({ "paths": ["/n/plan.md"] }),
+            }
+        );
+    }
+
+    #[test]
     fn thread_is_ephemeral_read_only_and_without_tools() {
         let config = json!({ "model": "gpt-6.1-sol", "mcp_servers": { "node_repl": { "command": "node" }, "docs": {} } });
-        let params = thread_params(&config, "Be brief.");
+        let params = thread_params(&config, "Be brief.", None);
         assert_eq!(params["sandbox"], "read-only");
         assert_eq!(params["approvalPolicy"], "never");
         assert_eq!(params["ephemeral"], true);
@@ -655,7 +878,7 @@ mod tests {
             json!({ "node_repl": { "enabled": false }, "docs": { "enabled": false } })
         );
         assert_eq!(
-            thread_params(&json!({}), SYSTEM_PROMPT)["config"]["mcp_servers"],
+            thread_params(&json!({}), SYSTEM_PROMPT, None)["config"]["mcp_servers"],
             json!({})
         );
     }
@@ -772,7 +995,7 @@ note turn/completed '{"threadId":"t1","turn":{"id":"u1","items":[],"status":"com
 
         fn start_fake(log: &TempFile, turn: &str) -> (TempFile, Box<dyn Conversation>) {
             let (file, program) = fake_codex(log, turn);
-            let conversation = start(&program, &get_expanded_path(), SYSTEM_PROMPT).unwrap();
+            let conversation = start(&program, &get_expanded_path(), SYSTEM_PROMPT, None).unwrap();
             (file, conversation)
         }
 
@@ -977,7 +1200,7 @@ case "$line" in
 esac
 done"#,
             );
-            let mut codex = start(&program, &get_expanded_path(), SYSTEM_PROMPT).unwrap();
+            let mut codex = start(&program, &get_expanded_path(), SYSTEM_PROMPT, None).unwrap();
             let (sink, rx) = channel_sink();
             codex.prompt(&request(None), sink).unwrap();
             assert_eq!(
@@ -1034,7 +1257,7 @@ read answer; printf '%s\n' "$answer" >> '{log}'
         fn start_reports_an_exit_during_the_handshake() {
             let (_file, program) = fake_tool("echo 'Error: not logged in' >&2; exit 1");
             assert_eq!(
-                start(&program, &get_expanded_path(), SYSTEM_PROMPT).err(),
+                start(&program, &get_expanded_path(), SYSTEM_PROMPT, None).err(),
                 Some("Codex stopped unexpectedly: Error: not logged in".to_string())
             );
         }
@@ -1058,7 +1281,7 @@ read answer; printf '%s\n' "$answer" >> '{log}'
 
         impl CodexConversationTestHandle {
             fn start(program: &str) -> Self {
-                Self(start_thread(program, &get_expanded_path(), SYSTEM_PROMPT).unwrap())
+                Self(start_thread(program, &get_expanded_path(), SYSTEM_PROMPT, None).unwrap())
             }
         }
 
@@ -1118,7 +1341,7 @@ done"#,
             );
         }
 
-        let mut codex = start(&program, &path, SYSTEM_PROMPT).unwrap();
+        let mut codex = start(&program, &path, SYSTEM_PROMPT, None).unwrap();
         let first = PromptRequest {
             instruction: "Continue writing with one short sentence.".to_string(),
             before: "# Cats\n\nCats sleep a lot. ".to_string(),
@@ -1128,6 +1351,7 @@ done"#,
             model,
             read_only: false,
             kind: crate::ai::SessionKind::Inline,
+            tools: None,
         };
         let (sink, rx) = channel_sink();
         let started = std::time::Instant::now();

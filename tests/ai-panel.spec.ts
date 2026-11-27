@@ -44,7 +44,7 @@ test("the top bar button opens the chat, and a chat turn sends the open note", a
   expect(native.aiPrompts).toHaveLength(1);
   const { request } = native.aiPrompts[0];
   expect(request.kind).toBe("chat");
-  expect(request.instruction).toContain('<note title="plan" path="plan">');
+  expect(request.instruction).toContain('<note title="plan" path="plan.md">');
   expect(request.instruction).toContain("Ship the panel.");
   expect(request.instruction.endsWith("Summarize")).toBe(true);
   // The chat and both messages are stored, with a title from the message.
@@ -132,8 +132,8 @@ test("a removed note badge and a [[ mention change the context", async ({ page, 
 
   await expect(panel.getByText("Ok.")).toBeVisible();
   const { instruction } = native.aiPrompts[0].request;
-  expect(instruction).not.toContain('path="plan"');
-  expect(instruction).toContain('<note title="ideas" path="ideas">\n# Ideas\n\nMore tests.\n</note>');
+  expect(instruction).not.toContain('path="plan.md"');
+  expect(instruction).toContain('<note title="ideas" path="ideas.md">\n# Ideas\n\nMore tests.\n</note>');
 });
 
 test("Replace puts the answer in place of the selection", async ({ page, native }) => {
@@ -260,6 +260,40 @@ test("the changed files since the chat started show with their diff", async ({ p
   await expect(panel.getByText("+Ship it now.")).toBeVisible();
   await expect(panel.getByText("-Ship the panel.")).toBeVisible();
   await expect(panel.getByText("+++ b/plan.md")).toHaveCount(0);
+});
+
+test("tools may change files only with a checkpoint, and tool calls show as lines", async ({ page, native }) => {
+  await openLibrary(page, native);
+  native.checkpoints = [A];
+  const panel = await openPanel(page);
+  native.aiReplies.push(
+    [
+      { type: "delta", text: "Reading. " },
+      { type: "toolCall", id: "t1", name: "read", input: { path: "/tmp/notes/plan.md" } },
+      { type: "toolResult", id: "t1", output: "# Plan\n\nShip the panel.", isError: false },
+      { type: "toolCall", id: "t2", name: "edit", input: { path: "/tmp/notes/plan.md" } },
+      { type: "toolResult", id: "t2", output: "denied", isError: true },
+      { type: "delta", text: "I could not edit it." },
+      { type: "done", text: "I could not edit it.", aborted: false },
+    ],
+    answer("Read only."),
+  );
+  await panel.getByRole("combobox", { name: "Message" }).fill("Edit the plan");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("I could not edit it.")).toBeVisible();
+
+  expect(native.aiPrompts[0].request.tools).toBe("write");
+  await expect(panel.getByText("Reading.")).toBeVisible();
+  const read = panel.getByRole("button", { name: /read plan\.md/ });
+  await expect(panel.getByRole("button", { name: /edit plan\.md failed/ })).toBeVisible();
+  await read.click();
+  await expect(panel.getByText("Ship the panel.", { exact: false }).last()).toBeVisible();
+
+  // No checkpoint for the next turn: read-only tools.
+  await panel.getByRole("combobox", { name: "Message" }).fill("Again");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Read only.")).toBeVisible();
+  expect(native.aiPrompts[1].request.tools).toBe("read");
 });
 
 test("without checkpoints there is no restore and no changed files", async ({ page, native }) => {
