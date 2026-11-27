@@ -2,6 +2,7 @@
 //! backend behind the `Conversation` trait. One conversation per popover.
 //! Events stream to the requesting webview through a Tauri `Channel`.
 
+pub(crate) mod chats;
 mod claude;
 mod codex;
 mod ollama;
@@ -22,6 +23,32 @@ pub(crate) const SYSTEM_PROMPT: &str =
     "You are a writing assistant inside a markdown note editor. \
 Follow the user's instruction. Output only the resulting markdown, no preamble, \
 no code fences around the whole answer. Do not repeat the rest of the document.";
+
+const CHAT_SYSTEM_PROMPT: &str =
+    "You are an assistant in a chat panel of Itch, a markdown note-taking app. \
+The user talks with you about their notes and their writing. Answer in markdown. \
+Be concise. When you write text for a note, give only that text, ready to insert.";
+
+/// What a session is for. It sets the system prompt of the tool and how
+/// prompts are built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionKind {
+    /// The inline AI menu in the editor.
+    #[default]
+    Inline,
+    /// The AI chat panel.
+    Chat,
+}
+
+impl SessionKind {
+    fn system_prompt(self) -> &'static str {
+        match self {
+            SessionKind::Inline => SYSTEM_PROMPT,
+            SessionKind::Chat => CHAT_SYSTEM_PROMPT,
+        }
+    }
+}
 
 /// Maximum characters of surrounding document sent as context.
 const CONTEXT_BUDGET_CHARS: usize = 24_000;
@@ -75,12 +102,15 @@ impl Provider {
 }
 
 /// Prompt input from the editor. `before` and `after` are the document
-/// markdown on each side of the selection (or cursor).
+/// markdown on each side of the selection (or cursor). Chat prompts use
+/// only `instruction`, which the panel builds with its context.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptRequest {
     pub instruction: String,
+    #[serde(default)]
     pub before: String,
+    #[serde(default)]
     pub after: String,
     /// Selected text as markdown. `None` in cursor mode.
     pub selection: Option<String>,
@@ -95,6 +125,9 @@ pub struct PromptRequest {
     /// does not replace the selection.
     #[serde(default)]
     pub read_only: bool,
+    /// The kind of the session. It applies when the tool starts.
+    #[serde(default)]
+    pub kind: SessionKind,
 }
 
 impl PromptRequest {
@@ -119,9 +152,27 @@ impl PromptRequest {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AiEvent {
-    Delta { text: String },
-    Done { text: String, aborted: bool },
-    Error { message: String },
+    Delta {
+        text: String,
+    },
+    /// Thinking text of the model. It is not part of the answer.
+    Reasoning {
+        text: String,
+    },
+    Done {
+        text: String,
+        aborted: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl AiEvent {
+    /// True for the last event of a run.
+    pub fn ends_run(&self) -> bool {
+        matches!(self, AiEvent::Done { .. } | AiEvent::Error { .. })
+    }
 }
 
 /// Receives the events of one run.
@@ -155,6 +206,15 @@ impl Run {
         if let Some(sink) = &self.sink {
             self.text.push_str(text);
             sink(AiEvent::Delta {
+                text: text.to_string(),
+            });
+        }
+    }
+
+    /// Streams thinking text. Does nothing without an active run.
+    pub fn reasoning(&self, text: &str) {
+        if let Some(sink) = &self.sink {
+            sink(AiEvent::Reasoning {
                 text: text.to_string(),
             });
         }
@@ -248,7 +308,7 @@ fn truncate_context(before: &str, after: &str, budget: usize) -> (String, String
 /// Follow-up prompts (refinements) send only the instruction.
 pub(crate) fn build_prompt(request: &PromptRequest, include_context: bool) -> String {
     let instruction = request.instruction.trim();
-    if !include_context {
+    if !include_context || request.kind == SessionKind::Chat {
         return instruction.to_string();
     }
     let (before, after) = truncate_context(&request.before, &request.after, CONTEXT_BUDGET_CHARS);
@@ -391,18 +451,24 @@ fn resolve_program(
     }
 }
 
-/// Starts a conversation with `provider`.
-fn start(provider: Provider, program: &str, path: &str) -> Result<Box<dyn Conversation>, String> {
+/// Starts a conversation with `provider` for a session of `kind`.
+fn start(
+    provider: Provider,
+    kind: SessionKind,
+    program: &str,
+    path: &str,
+) -> Result<Box<dyn Conversation>, String> {
+    let system_prompt = kind.system_prompt();
     match provider {
         Provider::Pi => Ok(Box::new(pi::PiProcess::spawn(
             program,
-            &pi::build_args(),
+            &pi::build_args(system_prompt),
             path,
         )?)),
-        Provider::Claude => claude::start(program, path),
-        Provider::Codex => codex::start(program, path),
-        Provider::OpenCode => Ok(Box::new(opencode::start(program, path)?)),
-        Provider::Ollama => ollama::start(program, path),
+        Provider::Claude => claude::start(program, path, system_prompt),
+        Provider::Codex => codex::start(program, path, system_prompt),
+        Provider::OpenCode => Ok(Box::new(opencode::start(program, path, system_prompt)?)),
+        Provider::Ollama => ollama::start(program, path, system_prompt),
     }
 }
 
@@ -476,6 +542,7 @@ pub async fn ai_list_models(
 
 struct Session {
     provider: Provider,
+    kind: SessionKind,
     conversation: Box<dyn Conversation>,
 }
 
@@ -489,6 +556,9 @@ struct SessionMap {
     starting: HashMap<String, String>,
     /// Starting sessions that were closed. Their tool stops when it started.
     cancelled: HashSet<String>,
+    /// Starting sessions whose run was stopped. Their tool stays, but the
+    /// prompt is not sent.
+    aborted: HashSet<String>,
 }
 
 /// Open popover conversations. The map lock is held only for short map
@@ -526,12 +596,19 @@ impl AiSessions {
     ) -> Result<(), String> {
         if let Some(session) = self.get(session_id)? {
             let mut session = session.lock().map_err(|_| "AI session is broken.")?;
-            if session.provider == provider && session.conversation.is_alive() {
+            if session.provider == provider
+                && session.kind == request.kind
+                && session.conversation.is_alive()
+            {
                 return session.conversation.prompt(request, sink);
             }
         }
         let old = {
             let mut map = self.map()?;
+            // One start per session, so that its Stop and Close flags are its own.
+            if map.starting.contains_key(session_id) {
+                return Err(format!("{} is still starting.", provider.name()));
+            }
             map.starting
                 .insert(session_id.to_string(), window.to_string());
             map.open.remove(session_id)
@@ -539,32 +616,45 @@ impl AiSessions {
         // Stop an exited tool before a new one starts.
         drop(old);
         let started = start();
-        let session = {
-            let mut map = self.map()?;
-            map.starting.remove(session_id);
-            if map.cancelled.remove(session_id) {
-                None
-            } else {
-                let session = Arc::new(Mutex::new(Session {
-                    provider,
-                    conversation: started?,
-                }));
-                map.open.insert(
-                    session_id.to_string(),
-                    (window.to_string(), Arc::clone(&session)),
-                );
-                Some(session)
-            }
-        };
-        // The session closed while its tool started: `started` stops the tool.
-        let Some(session) = session else {
+        let mut map = self.map()?;
+        map.starting.remove(session_id);
+        let aborted = map.aborted.remove(session_id);
+        if map.cancelled.remove(session_id) {
+            // The session closed while its tool started: `started` stops the
+            // tool, after the map lock is released.
+            drop(map);
             return Ok(());
-        };
-        let mut session = session.lock().map_err(|_| "AI session is broken.")?;
-        session.conversation.prompt(request, sink)
+        }
+        let session = Arc::new(Mutex::new(Session {
+            provider,
+            kind: request.kind,
+            conversation: started?,
+        }));
+        // Locked before it is in the map: a Stop waits until the run started.
+        let mut locked = session.lock().map_err(|_| "AI session is broken.")?;
+        map.open.insert(
+            session_id.to_string(),
+            (window.to_string(), Arc::clone(&session)),
+        );
+        drop(map);
+        if aborted {
+            sink(AiEvent::Done {
+                text: String::new(),
+                aborted: true,
+            });
+            return Ok(());
+        }
+        locked.conversation.prompt(request, sink)
     }
 
     fn abort(&self, session_id: &str) -> Result<(), String> {
+        {
+            let mut map = self.map()?;
+            if map.starting.contains_key(session_id) {
+                map.aborted.insert(session_id.to_string());
+                return Ok(());
+            }
+        }
         match self.get(session_id)? {
             Some(session) => session
                 .lock()
@@ -632,8 +722,10 @@ pub async fn ai_prompt(
         let start = || {
             let path = search_path();
             let program = resolve_program(provider, pi_path.as_deref(), &path)?;
-            start(provider, &program, &path)
+            start(provider, request.kind, &program, &path)
         };
+        // The inline menu shows no thinking text.
+        let inline = request.kind == SessionKind::Inline;
         app.state::<AiSessions>().prompt(
             &session_id,
             &label,
@@ -641,7 +733,9 @@ pub async fn ai_prompt(
             start,
             &request,
             Box::new(move |event| {
-                let _ = on_event.send(event);
+                if !(inline && matches!(event, AiEvent::Reasoning { .. })) {
+                    let _ = on_event.send(event);
+                }
             }),
         )
     })
@@ -693,9 +787,11 @@ mod tests {
             "thinking": "low",
             "model": "anthropic/claude-haiku-5-5",
             "readOnly": true,
+            "kind": "chat",
         }))
         .unwrap();
         assert!(request.read_only);
+        assert_eq!(request.kind, SessionKind::Chat);
         assert_eq!(request.thinking(), Some("low"));
         assert_eq!(request.model(), Some("anthropic/claude-haiku-5-5"));
     }
@@ -726,6 +822,34 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
         assert!(!run.is_active());
+    }
+
+    #[test]
+    fn run_streams_reasoning_outside_the_answer() {
+        let (sink, rx) = test_support::channel_sink();
+        let mut run = Run::default();
+        run.reasoning("ignored before the run");
+        run.start("tool", sink).unwrap();
+        run.reasoning("hmm");
+        run.delta("Hi");
+        run.finish(None, false);
+        let events: Vec<AiEvent> = rx.try_iter().collect();
+        assert_eq!(
+            events,
+            [
+                AiEvent::Reasoning {
+                    text: "hmm".to_string()
+                },
+                AiEvent::Delta {
+                    text: "Hi".to_string()
+                },
+                AiEvent::Done {
+                    text: "Hi".to_string(),
+                    aborted: false
+                },
+            ]
+        );
+        assert!(!events[0].ends_run() && !events[1].ends_run() && events[2].ends_run());
     }
 
     #[test]
@@ -824,6 +948,7 @@ mod tests {
         id: &str,
         window: &str,
         conversation: FakeConversation,
+        sink: Sink,
     ) -> (
         mpsc::Receiver<()>,
         mpsc::Sender<()>,
@@ -843,7 +968,7 @@ mod tests {
                     Ok(Box::new(conversation) as Box<dyn Conversation>)
                 },
                 &request(None),
-                sink(),
+                sink,
             )
         });
         (entered, release, handle)
@@ -865,6 +990,84 @@ mod tests {
         assert_eq!(first.prompts(), 2);
         sessions.close("s");
         assert!(first.is_dropped());
+    }
+
+    #[test]
+    fn sessions_restart_when_the_kind_changes() {
+        let sessions = AiSessions::default();
+        let mut inline = fake(true);
+        let conversation = inline.conversation.take().unwrap();
+        let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
+        sessions
+            .prompt("s", "w", Provider::Pi, start, &request(None), sink())
+            .unwrap();
+        let mut chat = fake(true);
+        let conversation = chat.conversation.take().unwrap();
+        let start = || Ok(Box::new(conversation) as Box<dyn Conversation>);
+        let chat_request = PromptRequest {
+            kind: SessionKind::Chat,
+            ..request(None)
+        };
+        sessions
+            .prompt("s", "w", Provider::Pi, start, &chat_request, sink())
+            .unwrap();
+        assert!(inline.is_dropped());
+        assert_eq!(chat.prompts(), 1);
+    }
+
+    #[test]
+    fn stopping_during_the_start_keeps_the_tool_and_skips_the_prompt() {
+        let sessions = Arc::new(AiSessions::default());
+        let mut tool = fake(true);
+        let (events, rx) = test_support::channel_sink();
+        let (entered, release, handle) = start_in_background(
+            &sessions,
+            "s",
+            "w",
+            tool.conversation.take().unwrap(),
+            events,
+        );
+        entered.recv().unwrap();
+        sessions.abort("s").unwrap();
+        release.send(()).unwrap();
+        assert_eq!(handle.join().unwrap(), Ok(()));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(AiEvent::Done {
+                text: String::new(),
+                aborted: true
+            })
+        );
+        assert_eq!(tool.prompts(), 0);
+        // The next prompt uses the tool that started.
+        let unused = || Err::<Box<dyn Conversation>, String>("no second start".to_string());
+        sessions
+            .prompt("s", "w", Provider::Pi, unused, &request(None), sink())
+            .unwrap();
+        assert_eq!(tool.prompts(), 1);
+    }
+
+    #[test]
+    fn a_prompt_during_the_start_of_its_session_is_rejected() {
+        let sessions = Arc::new(AiSessions::default());
+        let mut tool = fake(true);
+        let (entered, release, handle) = start_in_background(
+            &sessions,
+            "s",
+            "w",
+            tool.conversation.take().unwrap(),
+            sink(),
+        );
+        entered.recv().unwrap();
+        sessions.close("s");
+        let unused = || Err::<Box<dyn Conversation>, String>("no second start".to_string());
+        assert_eq!(
+            sessions.prompt("s", "w", Provider::Pi, unused, &request(None), sink()),
+            Err("pi is still starting.".to_string())
+        );
+        release.send(()).unwrap();
+        assert_eq!(handle.join().unwrap(), Ok(()));
+        assert!(tool.is_dropped());
     }
 
     #[test]
@@ -890,8 +1093,13 @@ mod tests {
     fn closing_during_the_start_stops_the_new_tool() {
         let sessions = Arc::new(AiSessions::default());
         let mut tool = fake(true);
-        let (entered, release, handle) =
-            start_in_background(&sessions, "s", "w", tool.conversation.take().unwrap());
+        let (entered, release, handle) = start_in_background(
+            &sessions,
+            "s",
+            "w",
+            tool.conversation.take().unwrap(),
+            sink(),
+        );
         entered.recv().unwrap();
         sessions.close("s");
         release.send(()).unwrap();
@@ -905,8 +1113,13 @@ mod tests {
     fn closing_the_window_during_the_start_stops_the_new_tool() {
         let sessions = Arc::new(AiSessions::default());
         let mut tool = fake(true);
-        let (entered, release, handle) =
-            start_in_background(&sessions, "s", "w", tool.conversation.take().unwrap());
+        let (entered, release, handle) = start_in_background(
+            &sessions,
+            "s",
+            "w",
+            tool.conversation.take().unwrap(),
+            sink(),
+        );
         entered.recv().unwrap();
         sessions.close_window("other");
         sessions.close_window("w");
@@ -920,8 +1133,13 @@ mod tests {
     fn a_slow_start_does_not_block_other_sessions() {
         let sessions = Arc::new(AiSessions::default());
         let mut slow = fake(true);
-        let (entered, release, handle) =
-            start_in_background(&sessions, "slow", "w", slow.conversation.take().unwrap());
+        let (entered, release, handle) = start_in_background(
+            &sessions,
+            "slow",
+            "w",
+            slow.conversation.take().unwrap(),
+            sink(),
+        );
         entered.recv().unwrap();
         // While "slow" starts, other sessions work.
         let mut other = fake(true);
@@ -973,6 +1191,13 @@ mod tests {
             None
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn session_kinds_use_lowercase_names() {
+        let kinds: Vec<SessionKind> =
+            serde_json::from_value(serde_json::json!(["inline", "chat"])).unwrap();
+        assert_eq!(kinds, [SessionKind::Inline, SessionKind::Chat]);
     }
 
     #[test]
@@ -1067,6 +1292,24 @@ mod tests {
         assert!(prompt.contains("<selection>\nold text\n</selection>"));
         assert!(prompt.contains("Do not rewrite the selected text"));
         assert!(!prompt.contains("replaces the selected text"));
+    }
+
+    #[test]
+    fn chat_prompt_is_sent_as_written() {
+        let req = PromptRequest {
+            kind: SessionKind::Chat,
+            instruction: "<note path=\"a.md\">Hi</note>\n\nSummarize".to_string(),
+            ..request(Some("x"))
+        };
+        assert_eq!(build_prompt(&req, true), req.instruction);
+    }
+
+    #[test]
+    fn chat_request_needs_no_document() {
+        let req: PromptRequest =
+            serde_json::from_value(serde_json::json!({ "instruction": "Hi" })).unwrap();
+        assert_eq!(req.before, "");
+        assert_eq!(req.kind, SessionKind::Inline);
     }
 
     #[test]

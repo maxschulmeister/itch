@@ -4,9 +4,7 @@
 
 use super::process::{exit_message, kill_tree, read_stderr_tail, SpawnTree};
 use super::rpc::{Rpc, RpcHandler};
-use super::{
-    build_prompt, Conversation, Model, ModelList, PromptRequest, Run, Sink, SYSTEM_PROMPT,
-};
+use super::{build_prompt, Conversation, Model, ModelList, PromptRequest, Run, Sink};
 use crate::no_window_cmd;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
@@ -34,7 +32,7 @@ const MODELS_TIMEOUT: Duration = Duration::from_secs(30);
 /// agent, which has the Itch system prompt and may use no tool, no title
 /// agent (it sends the first prompt to a second model call), and the user
 /// MCP servers `mcp_servers` turned off.
-fn config_content(mcp_servers: &[String]) -> String {
+fn config_content(mcp_servers: &[String], system_prompt: &str) -> String {
     let mcp: serde_json::Map<String, Value> = mcp_servers
         .iter()
         .map(|name| (name.clone(), json!({ "enabled": false })))
@@ -45,7 +43,7 @@ fn config_content(mcp_servers: &[String]) -> String {
             AGENT: {
                 "description": "Itch writing assistant",
                 "mode": "primary",
-                "prompt": SYSTEM_PROMPT,
+                "prompt": system_prompt,
                 "permission": { "*": "deny" },
             },
         },
@@ -129,12 +127,15 @@ fn user_mcp_servers(program: &str, path: &str) -> Result<Vec<String>, String> {
 /// `opencode acp` without external plugins, with the Itch config (see
 /// `config_content`) and a session database in memory (no session history
 /// on disk).
-fn acp_command(program: &str, path: &str, mcp_servers: &[String]) -> Command {
+fn acp_command(program: &str, path: &str, mcp_servers: &[String], system_prompt: &str) -> Command {
     let mut command = no_window_cmd(program);
     command
         .args(["acp", "--pure"])
         .env("PATH", path)
-        .env("OPENCODE_CONFIG_CONTENT", config_content(mcp_servers))
+        .env(
+            "OPENCODE_CONFIG_CONTENT",
+            config_content(mcp_servers, system_prompt),
+        )
         .env("OPENCODE_DB", ":memory:")
         // Keeps `~/.claude/CLAUDE.md` out of the system prompt.
         .env("OPENCODE_DISABLE_CLAUDE_CODE", "1");
@@ -170,14 +171,26 @@ fn user_message(error: &str) -> String {
         .to_string()
 }
 
-/// The answer text of a `session/update` notification. `None` for other
-/// updates, for example thinking text or tool calls.
-fn message_chunk(params: &Value) -> Option<&str> {
+/// Text of a `session/update` notification.
+#[derive(Debug, PartialEq)]
+enum Chunk<'a> {
+    Answer(&'a str),
+    Thought(&'a str),
+}
+
+/// The answer or thinking text of a `session/update` notification. `None`
+/// for other updates, for example tool calls.
+fn text_chunk(params: &Value) -> Option<Chunk<'_>> {
     let update = &params["update"];
-    if update["sessionUpdate"] != "agent_message_chunk" || update["content"]["type"] != "text" {
+    if update["content"]["type"] != "text" {
         return None;
     }
-    update["content"]["text"].as_str()
+    let text = update["content"]["text"].as_str()?;
+    match update["sessionUpdate"].as_str()? {
+        "agent_message_chunk" => Some(Chunk::Answer(text)),
+        "agent_thought_chunk" => Some(Chunk::Thought(text)),
+        _ => None,
+    }
 }
 
 /// A session setting (`configOptions` entry) and its current value.
@@ -346,8 +359,12 @@ impl RpcHandler for Handler {
         if method != "session/update" {
             return;
         }
-        if let (Some(text), Ok(mut shared)) = (message_chunk(params), self.0.lock()) {
-            shared.run.delta(text);
+        let (Some(chunk), Ok(mut shared)) = (text_chunk(params), self.0.lock()) else {
+            return;
+        };
+        match chunk {
+            Chunk::Answer(text) => shared.run.delta(text),
+            Chunk::Thought(text) => shared.run.reasoning(text),
         }
     }
 
@@ -379,13 +396,13 @@ pub struct OpenCode {
 }
 
 /// Starts OpenCode and opens a session with the Itch agent.
-pub fn start(program: &str, path: &str) -> Result<OpenCode, String> {
+pub fn start(program: &str, path: &str, system_prompt: &str) -> Result<OpenCode, String> {
     // Without the names the MCP servers start too: slower, but it works.
     let mcp_servers = user_mcp_servers(program, path).unwrap_or_default();
     let shared = Arc::new(Mutex::new(Shared::default()));
     let mut rpc = Rpc::spawn(
         TOOL,
-        acp_command(program, path, &mcp_servers),
+        acp_command(program, path, &mcp_servers, system_prompt),
         Handler(Arc::clone(&shared)),
     )?;
     let initialize = json!({
@@ -547,6 +564,7 @@ mod tests {
     use super::*;
     use crate::ai::test_support::{channel_sink, collect_run, request};
     use crate::ai::AiEvent;
+    use crate::ai::SYSTEM_PROMPT;
     use crate::get_expanded_path;
 
     #[test]
@@ -571,9 +589,9 @@ mod tests {
 
     #[test]
     fn config_defines_a_tool_free_agent_with_the_system_prompt() {
-        let config = value(&config_content(&[]));
+        let config = value(&config_content(&[], "Be brief."));
         let agent = &config["agent"][AGENT];
-        assert_eq!(agent["prompt"], SYSTEM_PROMPT);
+        assert_eq!(agent["prompt"], "Be brief.");
         assert_eq!(agent["mode"], "primary");
         assert_eq!(agent["permission"], json!({ "*": "deny" }));
         assert_eq!(config["agent"]["title"], json!({ "disable": true }));
@@ -582,10 +600,10 @@ mod tests {
 
     #[test]
     fn config_turns_off_the_given_mcp_servers() {
-        let config = value(&config_content(&[
-            "one".to_string(),
-            "my server".to_string(),
-        ]));
+        let config = value(&config_content(
+            &["one".to_string(), "my server".to_string()],
+            SYSTEM_PROMPT,
+        ));
         assert_eq!(
             config["mcp"],
             json!({ "one": { "enabled": false }, "my server": { "enabled": false } })
@@ -606,7 +624,7 @@ mod tests {
     #[test]
     fn acp_command_runs_without_plugins_history_or_claude_files() {
         let servers = ["one".to_string()];
-        let command = acp_command("opencode", "/bin", &servers);
+        let command = acp_command("opencode", "/bin", &servers, SYSTEM_PROMPT);
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, ["acp", "--pure"]);
         let env: Vec<(String, String)> = command
@@ -622,7 +640,10 @@ mod tests {
             ("PATH", "/bin".to_string()),
             ("OPENCODE_DB", ":memory:".to_string()),
             ("OPENCODE_DISABLE_CLAUDE_CODE", "1".to_string()),
-            ("OPENCODE_CONFIG_CONTENT", config_content(&servers)),
+            (
+                "OPENCODE_CONFIG_CONTENT",
+                config_content(&servers, SYSTEM_PROMPT),
+            ),
         ] {
             assert!(
                 env.iter().any(|(k, v)| k == key && *v == expected),
@@ -648,19 +669,19 @@ mod tests {
     }
 
     #[test]
-    fn reads_answer_chunks_and_ignores_thinking_and_other_updates() {
+    fn reads_answer_and_thinking_chunks_and_ignores_other_updates() {
         let chunk = value(
             r#"{"sessionId":"ses_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"msg_16abe7ad0001kzf2MPfopr48NO","content":{"type":"text","text":"Hi"}}}"#,
         );
-        assert_eq!(message_chunk(&chunk), Some("Hi"));
+        assert_eq!(text_chunk(&chunk), Some(Chunk::Answer("Hi")));
         let thought = value(
             r#"{"sessionId":"ses_1","update":{"sessionUpdate":"agent_thought_chunk","messageId":"prt_16abf5236001ORMyFyIHwmL4lM","content":{"type":"text","text":"Okay"}}}"#,
         );
-        assert_eq!(message_chunk(&thought), None);
+        assert_eq!(text_chunk(&thought), Some(Chunk::Thought("Okay")));
         let commands = value(
             r#"{"sessionId":"ses_1","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}"#,
         );
-        assert_eq!(message_chunk(&commands), None);
+        assert_eq!(text_chunk(&commands), None);
     }
 
     #[test]
@@ -870,7 +891,7 @@ done"#,
     ) {
         let log = crate::ai::test_support::TempFile::new("opencode-log");
         let (script, program) = fake_opencode(&log);
-        let opencode = start(&program, &get_expanded_path()).unwrap();
+        let opencode = start(&program, &get_expanded_path(), SYSTEM_PROMPT).unwrap();
         (log, script, opencode)
     }
 
@@ -1118,7 +1139,7 @@ done"#,
             "printf '\\033[91mError: \\033[0mConfiguration is invalid\\n' >&2; exit 1",
         );
         assert_eq!(
-            start(&program, &get_expanded_path()).err(),
+            start(&program, &get_expanded_path(), SYSTEM_PROMPT).err(),
             Some("OpenCode stopped unexpectedly: Error: Configuration is invalid".to_string())
         );
     }
@@ -1159,7 +1180,7 @@ done"#,
         println!("test model: {listed:?}");
 
         let started = std::time::Instant::now();
-        let mut opencode = start(&program, &path).unwrap();
+        let mut opencode = start(&program, &path, SYSTEM_PROMPT).unwrap();
         println!("started in {:?}", started.elapsed());
 
         let (sink, rx) = channel_sink();
@@ -1180,6 +1201,7 @@ done"#,
             thinking: None,
             model: Some(model),
             read_only: false,
+            kind: crate::ai::SessionKind::Inline,
         };
         let (sink, rx) = channel_sink();
         opencode.prompt(&first, sink).unwrap();
@@ -1205,7 +1227,10 @@ done"#,
         };
         opencode.prompt(&long, sink).unwrap();
         let first_delta = rx.recv_timeout(Duration::from_secs(120)).expect("no delta");
-        assert!(matches!(first_delta, AiEvent::Delta { .. }));
+        assert!(matches!(
+            first_delta,
+            AiEvent::Delta { .. } | AiEvent::Reasoning { .. }
+        ));
         opencode.abort().unwrap();
         let (_, end) = collect_run(&rx);
         println!("abort: {end:?}");

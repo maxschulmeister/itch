@@ -68,6 +68,12 @@ pub fn folder_key(canonical_folder: &Path) -> String {
     format!("{:016x}", hash)
 }
 
+/// The file key of a notes folder, for per-folder data in the app data
+/// folder (settings, chats).
+pub(crate) fn folder_key_of(folder: &str) -> String {
+    folder_key(&canonical_folder(folder))
+}
+
 /// Settings merged from the stored files, plus which files a legacy import must write.
 pub struct Resolved {
     pub settings: Settings,

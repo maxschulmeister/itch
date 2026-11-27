@@ -121,6 +121,7 @@ export function fitThinkingLevel(level: string, supported: string[]): string {
 
 export type AiEvent =
   | { type: "delta"; text: string }
+  | { type: "reasoning"; text: string }
   | { type: "done"; text: string; aborted: boolean }
   | { type: "error"; message: string };
 

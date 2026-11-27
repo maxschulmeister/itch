@@ -3,9 +3,7 @@
 //! conversation is one ephemeral, read-only thread without tools.
 
 use super::rpc::{Rpc, RpcHandler};
-use super::{
-    build_prompt, Conversation, Model, ModelList, PromptRequest, Run, Sink, SYSTEM_PROMPT,
-};
+use super::{build_prompt, Conversation, Model, ModelList, PromptRequest, Run, Sink};
 use crate::no_window_cmd;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -44,6 +42,11 @@ enum Event {
         text: String,
     },
     AnswerCompleted(String),
+    /// Thinking text or a thinking summary of the model.
+    Reasoning {
+        item: String,
+        text: String,
+    },
     TurnCompleted(TurnEnd),
     Other,
 }
@@ -73,6 +76,23 @@ fn parse_event(method: &str, params: &Value) -> Event {
             },
             _ => Event::Other,
         },
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            match (params["itemId"].as_str(), params["delta"].as_str()) {
+                (Some(item), Some(text)) => Event::Reasoning {
+                    item: item.to_string(),
+                    text: text.to_string(),
+                },
+                _ => Event::Other,
+            }
+        }
+        // Separates the parts of a thinking summary.
+        "item/reasoning/summaryPartAdded" if params["summaryIndex"].as_u64() > Some(0) => params
+            ["itemId"]
+            .as_str()
+            .map_or(Event::Other, |item| Event::Reasoning {
+                item: item.to_string(),
+                text: "\n\n".to_string(),
+            }),
         "item/completed" => answer_message(&params["item"])
             .and_then(|item| item["text"].as_str())
             .map_or(Event::Other, |text| {
@@ -121,7 +141,7 @@ fn answer_request(method: &str) -> Result<Value, String> {
 /// and has no tools: the tool features, web search and the MCP servers of
 /// the user config are off. It is a writing helper, not a coding session,
 /// so the user hooks and the `notify` program do not run.
-fn thread_params(config: &Value) -> Value {
+fn thread_params(config: &Value, system_prompt: &str) -> Value {
     let features: serde_json::Map<String, Value> = TOOL_FEATURES
         .iter()
         .chain(["hooks"].iter())
@@ -139,7 +159,7 @@ fn thread_params(config: &Value) -> Value {
         "approvalPolicy": "never",
         "ephemeral": true,
         // Added to the Codex base instructions, which stay in place.
-        "developerInstructions": SYSTEM_PROMPT,
+        "developerInstructions": system_prompt,
         "config": {
             "features": features,
             "web_search": "disabled",
@@ -220,6 +240,8 @@ struct RunState {
     answer_items: Vec<String>,
     /// Text of the last completed answer message of the current run.
     answer: Option<String>,
+    /// The reasoning item that streamed last in the current run.
+    reasoning_item: Option<String>,
     /// Set when Codex exited. A message for the user.
     exited: Option<String>,
 }
@@ -239,6 +261,18 @@ impl RpcHandler for Handler {
                 state.run.delta(&text)
             }
             Event::AnswerCompleted(text) => state.answer = Some(text),
+            Event::Reasoning { item, text } => {
+                // Separates the reasoning items of a turn.
+                if state
+                    .reasoning_item
+                    .as_ref()
+                    .is_some_and(|last| *last != item)
+                {
+                    state.run.reasoning("\n\n");
+                }
+                state.run.reasoning(&text);
+                state.reasoning_item = Some(item);
+            }
             Event::TurnCompleted(end) => {
                 let answer = state.answer.take();
                 match end {
@@ -297,15 +331,27 @@ pub struct CodexConversation {
 }
 
 /// Starts Codex and a new thread.
-pub fn start(program: &str, path: &str) -> Result<Box<dyn Conversation>, String> {
-    Ok(Box::new(start_thread(program, path)?))
+pub fn start(
+    program: &str,
+    path: &str,
+    system_prompt: &str,
+) -> Result<Box<dyn Conversation>, String> {
+    Ok(Box::new(start_thread(program, path, system_prompt)?))
 }
 
-fn start_thread(program: &str, path: &str) -> Result<CodexConversation, String> {
+fn start_thread(
+    program: &str,
+    path: &str,
+    system_prompt: &str,
+) -> Result<CodexConversation, String> {
     let state = Arc::new(Mutex::new(RunState::default()));
     let (mut rpc, config) = connect(program, path, Handler(Arc::clone(&state)))?;
     let result = rpc
-        .call("thread/start", thread_params(&config), REQUEST_TIMEOUT)
+        .call(
+            "thread/start",
+            thread_params(&config, system_prompt),
+            REQUEST_TIMEOUT,
+        )
         .map_err(|e| format!("Codex could not start a conversation: {e}"))?;
     let thread_id = result["thread"]["id"]
         .as_str()
@@ -366,6 +412,7 @@ impl Conversation for CodexConversation {
             state.run.start(TOOL, sink)?;
             state.answer_items.clear();
             state.answer = None;
+            state.reasoning_item = None;
         }
         let model = request
             .model()
@@ -431,6 +478,7 @@ mod tests {
     use super::*;
     use crate::ai::test_support::{channel_sink, collect_run, request};
     use crate::ai::AiEvent;
+    use crate::ai::SYSTEM_PROMPT;
 
     fn event(line: &str) -> Event {
         let value: Value = serde_json::from_str(line).unwrap();
@@ -460,6 +508,50 @@ mod tests {
             event(FINAL_COMPLETED),
             Event::AnswerCompleted("Hi!".to_string())
         );
+    }
+
+    #[test]
+    fn parses_reasoning_text_and_summaries() {
+        let summary = r#"{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t1","turnId":"u1","itemId":"rs_1","summaryIndex":0,"delta":"**Plan**"}}"#;
+        assert_eq!(event(summary), reasoning("rs_1", "**Plan**"));
+        let raw = r#"{"method":"item/reasoning/textDelta","params":{"threadId":"t1","turnId":"u1","itemId":"rs_1","contentIndex":0,"delta":"hmm"}}"#;
+        assert_eq!(event(raw), reasoning("rs_1", "hmm"));
+        let first_part = r#"{"method":"item/reasoning/summaryPartAdded","params":{"threadId":"t1","turnId":"u1","itemId":"rs_1","summaryIndex":0}}"#;
+        assert_eq!(event(first_part), Event::Other);
+        let next_part = first_part.replace(r#""summaryIndex":0"#, r#""summaryIndex":1"#);
+        assert_eq!(event(&next_part), reasoning("rs_1", "\n\n"));
+    }
+
+    fn reasoning(item: &str, text: &str) -> Event {
+        Event::Reasoning {
+            item: item.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn reasoning_items_of_a_turn_are_separated() {
+        let (sink, rx) = channel_sink();
+        let state = Arc::new(Mutex::new(RunState {
+            thread_id: "t1".to_string(),
+            ..RunState::default()
+        }));
+        state.lock().unwrap().run.start(TOOL, sink).unwrap();
+        let mut handler = Handler(Arc::clone(&state));
+        for (item, text) in [("rs_1", "a"), ("rs_1", "b"), ("rs_2", "c")] {
+            handler.notification(
+                "item/reasoning/textDelta",
+                &json!({ "threadId": "t1", "itemId": item, "delta": text }),
+            );
+        }
+        let texts: Vec<String> = rx
+            .try_iter()
+            .map(|event| match event {
+                AiEvent::Reasoning { text } => text,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["a", "b", "\n\n", "c"]);
     }
 
     #[test]
@@ -541,11 +633,11 @@ mod tests {
     #[test]
     fn thread_is_ephemeral_read_only_and_without_tools() {
         let config = json!({ "model": "gpt-6.1-sol", "mcp_servers": { "node_repl": { "command": "node" }, "docs": {} } });
-        let params = thread_params(&config);
+        let params = thread_params(&config, "Be brief.");
         assert_eq!(params["sandbox"], "read-only");
         assert_eq!(params["approvalPolicy"], "never");
         assert_eq!(params["ephemeral"], true);
-        assert_eq!(params["developerInstructions"], SYSTEM_PROMPT);
+        assert_eq!(params["developerInstructions"], "Be brief.");
         assert!(params.get("baseInstructions").is_none());
         assert_eq!(
             params["cwd"].as_str(),
@@ -563,7 +655,7 @@ mod tests {
             json!({ "node_repl": { "enabled": false }, "docs": { "enabled": false } })
         );
         assert_eq!(
-            thread_params(&json!({}))["config"]["mcp_servers"],
+            thread_params(&json!({}), SYSTEM_PROMPT)["config"]["mcp_servers"],
             json!({})
         );
     }
@@ -680,7 +772,7 @@ note turn/completed '{"threadId":"t1","turn":{"id":"u1","items":[],"status":"com
 
         fn start_fake(log: &TempFile, turn: &str) -> (TempFile, Box<dyn Conversation>) {
             let (file, program) = fake_codex(log, turn);
-            let conversation = start(&program, &get_expanded_path()).unwrap();
+            let conversation = start(&program, &get_expanded_path(), SYSTEM_PROMPT).unwrap();
             (file, conversation)
         }
 
@@ -885,7 +977,7 @@ case "$line" in
 esac
 done"#,
             );
-            let mut codex = start(&program, &get_expanded_path()).unwrap();
+            let mut codex = start(&program, &get_expanded_path(), SYSTEM_PROMPT).unwrap();
             let (sink, rx) = channel_sink();
             codex.prompt(&request(None), sink).unwrap();
             assert_eq!(
@@ -942,7 +1034,7 @@ read answer; printf '%s\n' "$answer" >> '{log}'
         fn start_reports_an_exit_during_the_handshake() {
             let (_file, program) = fake_tool("echo 'Error: not logged in' >&2; exit 1");
             assert_eq!(
-                start(&program, &get_expanded_path()).err(),
+                start(&program, &get_expanded_path(), SYSTEM_PROMPT).err(),
                 Some("Codex stopped unexpectedly: Error: not logged in".to_string())
             );
         }
@@ -966,7 +1058,7 @@ read answer; printf '%s\n' "$answer" >> '{log}'
 
         impl CodexConversationTestHandle {
             fn start(program: &str) -> Self {
-                Self(start_thread(program, &get_expanded_path()).unwrap())
+                Self(start_thread(program, &get_expanded_path(), SYSTEM_PROMPT).unwrap())
             }
         }
 
@@ -1026,7 +1118,7 @@ done"#,
             );
         }
 
-        let mut codex = start(&program, &path).unwrap();
+        let mut codex = start(&program, &path, SYSTEM_PROMPT).unwrap();
         let first = PromptRequest {
             instruction: "Continue writing with one short sentence.".to_string(),
             before: "# Cats\n\nCats sleep a lot. ".to_string(),
@@ -1035,6 +1127,7 @@ done"#,
             thinking: Some("low".to_string()),
             model,
             read_only: false,
+            kind: crate::ai::SessionKind::Inline,
         };
         let (sink, rx) = channel_sink();
         let started = std::time::Instant::now();
@@ -1062,7 +1155,10 @@ done"#,
         let (sink, rx) = channel_sink();
         codex.prompt(&long, sink).unwrap();
         let first_delta = rx.recv_timeout(Duration::from_secs(120)).expect("no delta");
-        assert!(matches!(first_delta, AiEvent::Delta { .. }));
+        assert!(matches!(
+            first_delta,
+            AiEvent::Delta { .. } | AiEvent::Reasoning { .. }
+        ));
         codex.abort().unwrap();
         let (_, end) = collect_run(&rx);
         println!("abort: {end:?}");

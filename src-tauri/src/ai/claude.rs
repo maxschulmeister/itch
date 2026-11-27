@@ -34,7 +34,7 @@ fn exit_message_for_user(message: String) -> String {
 /// Arguments for a text-only Claude Code without tools, user customizations
 /// (hooks, CLAUDE.md, plugins, MCP servers, skills) or saved sessions. Login
 /// and the model settings of the user still apply.
-pub fn build_args() -> Vec<String> {
+pub fn build_args(system_prompt: &str) -> Vec<String> {
     [
         "-p",
         "--input-format",
@@ -52,7 +52,7 @@ pub fn build_args() -> Vec<String> {
         "none",
         "--no-session-persistence",
         "--system-prompt",
-        SYSTEM_PROMPT,
+        system_prompt,
     ]
     .iter()
     .map(|arg| arg.to_string())
@@ -63,6 +63,7 @@ pub fn build_args() -> Vec<String> {
 #[derive(Debug, PartialEq)]
 enum Message {
     TextDelta(String),
+    ThinkingDelta(String),
     /// The end of a turn: the final text (if any), or the error text.
     TurnEnd(Result<Option<String>, String>),
     /// The answer to one of our control requests: its data, or the error.
@@ -81,8 +82,15 @@ fn parse_message(value: &Value) -> Message {
     match value["type"].as_str() {
         Some("stream_event") => {
             let delta = &value["event"]["delta"];
-            match (delta["type"].as_str(), delta["text"].as_str()) {
-                (Some("text_delta"), Some(text)) => Message::TextDelta(text.to_string()),
+            match delta["type"].as_str() {
+                Some("text_delta") => delta["text"]
+                    .as_str()
+                    .map_or(Message::Other, |text| Message::TextDelta(text.to_string())),
+                Some("thinking_delta") => {
+                    delta["thinking"].as_str().map_or(Message::Other, |text| {
+                        Message::ThinkingDelta(text.to_string())
+                    })
+                }
                 _ => Message::Other,
             }
         }
@@ -187,6 +195,7 @@ impl Shared {
     fn handle(&mut self, message: Message, writer: &JsonWriter) {
         match message {
             Message::TextDelta(text) => self.run.delta(&text),
+            Message::ThinkingDelta(text) => self.run.reasoning(&text),
             // An interrupted turn ends with an error result: keep the streamed text.
             Message::TurnEnd(result) => match (std::mem::take(&mut self.aborting), result) {
                 (true, _) => self.run.finish(None, true),
@@ -385,10 +394,14 @@ impl Conversation for ClaudeProcess {
 }
 
 /// Starts a conversation with Claude Code.
-pub fn start(program: &str, path_env: &str) -> Result<Box<dyn Conversation>, String> {
+pub fn start(
+    program: &str,
+    path_env: &str,
+    system_prompt: &str,
+) -> Result<Box<dyn Conversation>, String> {
     Ok(Box::new(ClaudeProcess::spawn(
         program,
-        &build_args(),
+        &build_args(system_prompt),
         path_env,
     )?))
 }
@@ -396,7 +409,7 @@ pub fn start(program: &str, path_env: &str) -> Result<Box<dyn Conversation>, Str
 /// Starts a short-lived Claude Code and asks it for its models with the
 /// `initialize` control request. This does not call the model.
 pub fn list_models(program: &str, path_env: &str) -> Result<ModelList, String> {
-    list_models_with(program, &build_args(), path_env)
+    list_models_with(program, &build_args(SYSTEM_PROMPT), path_env)
 }
 
 fn list_models_with(program: &str, args: &[String], path_env: &str) -> Result<ModelList, String> {
@@ -456,9 +469,14 @@ mod tests {
     }
 
     #[test]
-    fn ignores_thinking_and_other_lines() {
+    fn parses_thinking_delta() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm","estimated_tokens":50}}}"#;
+        assert_eq!(parse(line), Message::ThinkingDelta("hmm".to_string()));
+    }
+
+    #[test]
+    fn ignores_signatures_and_other_lines() {
         for line in [
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm","estimated_tokens":50}}}"#,
             r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAQ"}}}"#,
             r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#,
             r#"{"type":"system","subtype":"init","cwd":"/private/tmp","tools":[],"model":"claude-haiku-5-5"}"#,
@@ -564,7 +582,7 @@ mod tests {
 
     #[test]
     fn args_turn_off_tools_customizations_and_sessions() {
-        let args = build_args();
+        let args = build_args("Be brief.");
         let tools = args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(args[tools + 1], "");
         let prompts = args
@@ -582,7 +600,7 @@ mod tests {
             assert!(args.iter().any(|a| a == flag), "missing {flag}");
         }
         let system = args.iter().position(|a| a == "--system-prompt").unwrap();
-        assert_eq!(args[system + 1], SYSTEM_PROMPT);
+        assert_eq!(args[system + 1], "Be brief.");
         assert!(!args
             .iter()
             .any(|a| a.contains("dangerously") || a == "--model"));
@@ -971,7 +989,8 @@ sleep 30"#,
         }
         assert!(list.models.iter().any(|m| m.id == "haiku"));
 
-        let mut process = ClaudeProcess::spawn(&program, &build_args(), &path).unwrap();
+        let mut process =
+            ClaudeProcess::spawn(&program, &build_args(SYSTEM_PROMPT), &path).unwrap();
         let (sink, rx) = channel_sink();
         let missing = PromptRequest {
             model: Some("nope".to_string()),
@@ -990,6 +1009,7 @@ sleep 30"#,
             thinking: Some("low".to_string()),
             model: Some("haiku".to_string()),
             read_only: false,
+            kind: crate::ai::SessionKind::Inline,
         };
         let (sink, rx) = channel_sink();
         process.prompt(&first, sink).unwrap();
@@ -1015,7 +1035,10 @@ sleep 30"#,
         let (sink, rx) = channel_sink();
         process.prompt(&long, sink).unwrap();
         let first_delta = rx.recv_timeout(Duration::from_secs(120)).expect("no delta");
-        assert!(matches!(first_delta, AiEvent::Delta { .. }));
+        assert!(matches!(
+            first_delta,
+            AiEvent::Delta { .. } | AiEvent::Reasoning { .. }
+        ));
         process.abort().unwrap();
         let (_, end) = collect_run(&rx);
         println!("abort: {end:?}");

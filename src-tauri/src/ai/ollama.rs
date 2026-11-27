@@ -1,9 +1,7 @@
 //! The Ollama backend: the Ollama HTTP API (`POST /api/chat`, streaming).
 //! Ollama keeps no conversation, so the history lives here.
 
-use super::{
-    build_prompt, AiEvent, Conversation, Model, ModelList, PromptRequest, Sink, SYSTEM_PROMPT,
-};
+use super::{build_prompt, AiEvent, Conversation, Model, ModelList, PromptRequest, Sink};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
@@ -175,9 +173,10 @@ fn check_status(
 /// One line of the `/api/chat` stream.
 #[derive(Debug, PartialEq)]
 enum Chunk {
-    /// Answer text (thinking text is left out) and the end mark.
+    /// Answer text, thinking text and the end mark.
     Message {
         content: String,
+        thinking: String,
         done: bool,
     },
     Error(String),
@@ -197,6 +196,10 @@ fn parse_chunk(line: &str) -> Chunk {
     ) {
         (content, Some(done)) => Chunk::Message {
             content: content.unwrap_or_default().to_string(),
+            thinking: value["message"]["thinking"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             done,
         },
         _ => Chunk::Other,
@@ -304,13 +307,15 @@ impl State {
 /// to `/api/chat` on a stream thread.
 pub struct OllamaChat {
     server: Server,
+    system_prompt: String,
     state: Arc<Mutex<State>>,
 }
 
 impl OllamaChat {
-    fn new(server: Server) -> Self {
+    fn new(server: Server, system_prompt: &str) -> Self {
         Self {
             server,
+            system_prompt: system_prompt.to_string(),
             state: Arc::default(),
         }
     }
@@ -371,7 +376,14 @@ fn stream_chat(
             return Ok(());
         };
         match parse_chunk(&String::from_utf8_lossy(&line)) {
-            Chunk::Message { content, done } => {
+            Chunk::Message {
+                content,
+                thinking,
+                done,
+            } => {
+                if !thinking.is_empty() {
+                    (run.sink)(AiEvent::Reasoning { text: thinking });
+                }
                 if !content.is_empty() {
                     run.text.push_str(&content);
                     (run.sink)(AiEvent::Delta { text: content });
@@ -405,7 +417,7 @@ impl Conversation for OllamaChat {
         };
         let system = Message {
             role: "system",
-            content: SYSTEM_PROMPT.to_string(),
+            content: self.system_prompt.clone(),
         };
         let messages: Vec<&Message> = std::iter::once(&system)
             .chain(&state.history)
@@ -481,8 +493,15 @@ fn read_model_list(server: &Server) -> Result<ModelList, String> {
 
 /// Starts a conversation with the Ollama server. The `ollama` program only
 /// shows that Ollama is installed; the chat uses the HTTP API.
-pub fn start(_program: &str, _path: &str) -> Result<Box<dyn Conversation>, String> {
-    Ok(Box::new(OllamaChat::new(Server::from_env()?)))
+pub fn start(
+    _program: &str,
+    _path: &str,
+    system_prompt: &str,
+) -> Result<Box<dyn Conversation>, String> {
+    Ok(Box::new(OllamaChat::new(
+        Server::from_env()?,
+        system_prompt,
+    )))
 }
 
 /// Asks the Ollama server for its models.
@@ -494,6 +513,7 @@ pub fn list_models(_program: &str, _path: &str) -> Result<ModelList, String> {
 mod tests {
     use super::*;
     use crate::ai::test_support::{channel_sink, collect_run, request};
+    use crate::ai::SYSTEM_PROMPT;
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -559,7 +579,7 @@ mod tests {
         }
 
         fn chat(&self) -> OllamaChat {
-            OllamaChat::new(self.server.clone())
+            OllamaChat::new(self.server.clone(), SYSTEM_PROMPT)
         }
     }
 
@@ -721,6 +741,7 @@ mod tests {
             parse_chunk(line),
             Chunk::Message {
                 content: "?".to_string(),
+                thinking: String::new(),
                 done: false
             }
         );
@@ -729,6 +750,7 @@ mod tests {
             parse_chunk(thinking),
             Chunk::Message {
                 content: String::new(),
+                thinking: "Okay".to_string(),
                 done: false
             }
         );
@@ -737,6 +759,7 @@ mod tests {
             parse_chunk(last),
             Chunk::Message {
                 content: String::new(),
+                thinking: String::new(),
                 done: true
             }
         );
@@ -780,6 +803,35 @@ mod tests {
         assert_eq!(think_value("off"), json!(false));
         assert_eq!(think_value("on"), json!(true));
         assert_eq!(think_value("high"), json!("high"));
+    }
+
+    #[test]
+    fn chat_streams_thinking_as_reasoning() {
+        let server = hello_server();
+        let mut chat = server.chat();
+        let (sink, rx) = channel_sink();
+        chat.prompt(&request(None), sink).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            AiEvent::Reasoning {
+                text: "hmm".to_string()
+            }
+        );
+        assert_eq!(
+            collect_run(&rx),
+            ("Hello".to_string(), done_event("Hello", false))
+        );
+    }
+
+    #[test]
+    fn chat_sends_the_system_prompt_of_the_session() {
+        let server = hello_server();
+        let mut chat = OllamaChat::new(server.server.clone(), "Be brief.");
+        run(&mut chat, &request(None));
+        assert_eq!(
+            server.chat_bodies()[0]["messages"][0],
+            message("system", "Be brief.")
+        );
     }
 
     #[test]
@@ -941,7 +993,7 @@ mod tests {
     #[test]
     fn server_not_running_has_a_clear_message() {
         let server = closed_server();
-        let mut chat = OllamaChat::new(server.clone());
+        let mut chat = OllamaChat::new(server.clone(), SYSTEM_PROMPT);
         let req = PromptRequest {
             model: Some("m".to_string()),
             ..request(None)
@@ -1089,7 +1141,7 @@ mod tests {
         let model = std::env::var("OLLAMA_TEST_MODEL").unwrap_or_else(|_| "qwen3:0.6b".into());
         assert!(list.models.iter().any(|m| m.id == model));
 
-        let mut chat = start("ollama", "").unwrap();
+        let mut chat = start("ollama", "", SYSTEM_PROMPT).unwrap();
         let (sink, rx) = channel_sink();
         let missing = PromptRequest {
             model: Some("nope-missing-model".to_string()),
@@ -1108,6 +1160,7 @@ mod tests {
             thinking: Some("off".to_string()),
             model: Some(model),
             read_only: false,
+            kind: crate::ai::SessionKind::Inline,
         };
         let (sink, rx) = channel_sink();
         chat.prompt(&first, sink).unwrap();
@@ -1136,7 +1189,10 @@ mod tests {
         let (sink, rx) = channel_sink();
         chat.prompt(&long, sink).unwrap();
         let first_delta = rx.recv_timeout(Duration::from_secs(120)).expect("no delta");
-        assert!(matches!(first_delta, AiEvent::Delta { .. }));
+        assert!(matches!(
+            first_delta,
+            AiEvent::Delta { .. } | AiEvent::Reasoning { .. }
+        ));
         chat.abort().unwrap();
         let (_, end) = collect_run(&rx);
         println!("abort: {end:?}");

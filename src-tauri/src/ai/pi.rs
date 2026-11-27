@@ -110,6 +110,7 @@ fn parse_models(response: &Value) -> Result<Vec<PiModel>, String> {
 #[derive(Debug, PartialEq)]
 enum Record {
     TextDelta(String),
+    ThinkingDelta(String),
     AssistantEnd { text: String, error: Option<String> },
     PromptAccepted,
     PromptRejected(String),
@@ -127,6 +128,7 @@ fn parse_record(line: &str) -> Record {
             let event = &value["assistantMessageEvent"];
             match (event["type"].as_str(), event["delta"].as_str()) {
                 (Some("text_delta"), Some(delta)) => Record::TextDelta(delta.to_string()),
+                (Some("thinking_delta"), Some(delta)) => Record::ThinkingDelta(delta.to_string()),
                 _ => Record::Other,
             }
         }
@@ -190,6 +192,7 @@ impl RunTracker {
     fn handle(&mut self, record: Record) -> Option<AiEvent> {
         match record {
             Record::TextDelta(text) => Some(AiEvent::Delta { text }),
+            Record::ThinkingDelta(text) => Some(AiEvent::Reasoning { text }),
             Record::AssistantEnd { text, error } => {
                 self.text = text;
                 self.error = error;
@@ -208,7 +211,7 @@ impl RunTracker {
     }
 }
 
-pub fn build_args() -> Vec<String> {
+pub fn build_args(system_prompt: &str) -> Vec<String> {
     [
         "--mode",
         "rpc",
@@ -223,7 +226,7 @@ pub fn build_args() -> Vec<String> {
         "--offline",
         "--no-approve",
         "--system-prompt",
-        SYSTEM_PROMPT,
+        system_prompt,
     ]
     .iter()
     .map(|arg| arg.to_string())
@@ -455,7 +458,7 @@ fn read_stdout(
             continue;
         };
         if let Some(event) = run.tracker.handle(record) {
-            let finished = !matches!(event, AiEvent::Delta { .. });
+            let finished = event.ends_run();
             (run.sink)(event);
             if finished {
                 slot.active = None;
@@ -544,7 +547,7 @@ fn scoped_models(
 /// models, else all available models. pi resolves the scope patterns.
 pub fn list_models(program: &str, path_env: &str) -> Result<PiModelList, String> {
     let mut child = no_window_cmd(program)
-        .args(build_args())
+        .args(build_args(SYSTEM_PROMPT))
         .env("PATH", path_env)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -764,9 +767,22 @@ mod tests {
     }
 
     #[test]
-    fn ignores_thinking_delta() {
+    fn parses_thinking_delta() {
         let line = r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"hmm"}}"#;
-        assert_eq!(parse_record(line), Record::Other);
+        assert_eq!(parse_record(line), Record::ThinkingDelta("hmm".to_string()));
+    }
+
+    #[test]
+    fn tracker_streams_thinking_as_reasoning() {
+        let mut tracker = RunTracker::default();
+        let event = tracker.handle(Record::ThinkingDelta("hmm".to_string()));
+        assert_eq!(
+            event,
+            Some(AiEvent::Reasoning {
+                text: "hmm".to_string()
+            })
+        );
+        assert!(!event.unwrap().ends_run());
     }
 
     #[test]
@@ -912,7 +928,7 @@ mod tests {
 
     #[test]
     fn args_use_minimal_fixed_setup() {
-        let args = build_args();
+        let args = build_args("Be brief.");
         for flag in [
             "--no-session",
             "--no-tools",
@@ -929,7 +945,7 @@ mod tests {
         }
         assert_eq!(args[0..2], ["--mode", "rpc"]);
         let prompt_index = args.iter().position(|a| a == "--system-prompt").unwrap();
-        assert!(args[prompt_index + 1].contains("Output only the resulting markdown"));
+        assert_eq!(args[prompt_index + 1], "Be brief.");
         assert!(!args.iter().any(|a| a == "--model"));
     }
 
@@ -1327,7 +1343,7 @@ sleep 30"#,
         let default_model = list.default_model.expect("a default model");
         assert!(list.models.iter().any(|m| m.key() == default_model));
 
-        let mut process = PiProcess::spawn(&program, &build_args(), &path).unwrap();
+        let mut process = PiProcess::spawn(&program, &build_args(SYSTEM_PROMPT), &path).unwrap();
         let (sink, rx) = channel_sink();
         let missing = PromptRequest {
             model: Some("nope/missing-model".to_string()),
@@ -1358,7 +1374,7 @@ sleep 30"#,
         let path = crate::ai::search_path();
         let program = crate::ai::resolve_program(crate::ai::Provider::Pi, None, &path)
             .expect("pi on PATH");
-        let mut process = PiProcess::spawn(&program, &build_args(), &path).unwrap();
+        let mut process = PiProcess::spawn(&program, &build_args(SYSTEM_PROMPT), &path).unwrap();
 
         let (sink, rx) = channel_sink();
         // Set PI_TEST_MODEL (provider/model) to test with a model that is not the default.
@@ -1370,6 +1386,7 @@ sleep 30"#,
             thinking: None,
             model: std::env::var("PI_TEST_MODEL").ok(),
             read_only: false,
+            kind: crate::ai::SessionKind::Inline,
         };
         process.prompt(&first, sink).unwrap();
         let (streamed, end) = collect_run(&rx);
@@ -1397,7 +1414,10 @@ sleep 30"#,
         let first_delta = rx
             .recv_timeout(std::time::Duration::from_secs(120))
             .expect("no delta");
-        assert!(matches!(first_delta, AiEvent::Delta { .. }));
+        assert!(matches!(
+            first_delta,
+            AiEvent::Delta { .. } | AiEvent::Reasoning { .. }
+        ));
         process.abort().unwrap();
         let (_, end) = collect_run(&rx);
         println!("abort: {end:?}");
