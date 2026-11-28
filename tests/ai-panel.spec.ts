@@ -372,7 +372,7 @@ test("stored chats are listed after a reload and open with their messages", asyn
   await expect(panel.getByText("Stored answer.")).toBeVisible();
 });
 
-test("the file window has the chat too: about its file, without tools or history", async ({ page, native }) => {
+test("the file window has the chat too: about its file, without tools", async ({ page, native }) => {
   await page.addInitScript(() => localStorage.setItem("itch.aiPanel.open", "true"));
   await native.openFileWindow(page);
   const editor = page.locator(".ProseMirror");
@@ -388,8 +388,6 @@ test("the file window has the chat too: about its file, without tools or history
   await page.getByRole("button", { name: /^Ask AI/ }).click();
   const input = panel.getByRole("textbox", { name: "Message" });
   await expect(input).toBeFocused();
-  await expect(panel.getByRole("heading", { name: "AI chat" })).toBeVisible();
-  await expect(panel.getByRole("button", { name: "Show chats" })).toHaveCount(0);
   // No notes to mention.
   await input.fill("[[No");
   await expect(panel.getByRole("listbox")).toHaveCount(0);
@@ -420,11 +418,15 @@ test("the file window has the chat too: about its file, without tools or history
   await expect(panel.getByRole("button", { name: "Replace the selection" })).toBeEnabled();
   await expect(panel.getByRole("button", { name: "Replace the whole file" })).toHaveCount(0);
 
-  // A new chat stops the tool of the old one: the old chat cannot be reached again.
+  // A new chat keeps the old one in the chat list, while the window is open.
   await panel.getByRole("button", { name: "New chat" }).click();
-  await expect.poll(() => native.aiCloses.length).toBe(1);
   await expect(panel.getByText("A shorter text.")).toHaveCount(0);
   await expect(panel.getByText("Ask about this file or a selection.")).toBeVisible();
+  await panel.getByRole("button", { name: "Show chats" }).click();
+  await panel.getByRole("button", { name: "Make it shorter" }).click();
+  await expect(panel.getByRole("heading", { name: "Make it shorter" })).toBeVisible();
+  await expect(panel.getByText("A shorter text.")).toBeVisible();
+  expect(native.count("ai_chat_create")).toBe(0);
 });
 
 test("a selected item without text, such as a rule, is a selection too", async ({ page, native }) => {

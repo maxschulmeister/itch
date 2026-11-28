@@ -8,19 +8,7 @@ import {
   type ThreadMessage,
 } from "@assistant-ui/react";
 import { createAssistantStream } from "assistant-stream";
-import {
-  appendChatMessage,
-  createChat,
-  deleteChat,
-  getChat,
-  listChatMessages,
-  listChats,
-  renameChat,
-  setChatArchived,
-  setChatCustom,
-  type StoredChat,
-  type StoredMessageItem,
-} from "../../services/aiChats";
+import type { ChatStore, StoredChat, StoredMessageItem } from "../../services/aiChats";
 import { messageText } from "./chatPrompt";
 
 const TITLE_MAX_CHARS = 60;
@@ -67,20 +55,20 @@ function toRepositoryItem(item: StoredMessageItem): ExportedMessageRepositoryIte
   } as ExportedMessageRepositoryItem;
 }
 
-/** Loads and saves the messages of the open chat. */
-function useChatHistory(): RuntimeAdapters {
+/** Loads and saves the messages of the open chat in `store`. */
+function useChatHistory(store: ChatStore): RuntimeAdapters {
   const aui = useAui();
   const history = useMemo<ThreadHistoryAdapter>(() => {
     const save = async (item: ExportedMessageRepositoryItem) => {
       // The first message can come before the chat is stored.
       const { remoteId } = await aui.threadListItem().initialize();
-      await appendChatMessage(remoteId, item as unknown as StoredMessageItem);
+      await store.append(remoteId, item as unknown as StoredMessageItem);
     };
     return {
       async load() {
         const { remoteId } = aui.threadListItem().getState();
         if (!remoteId) return { messages: [] };
-        const stored = await listChatMessages(remoteId);
+        const stored = await store.messages(remoteId);
         const messages = stored.flatMap((item) => toRepositoryItem(item) ?? []);
         if (messages.length < stored.length) {
           console.warn(`Skipped ${stored.length - messages.length} broken messages of chat ${remoteId}`);
@@ -90,47 +78,48 @@ function useChatHistory(): RuntimeAdapters {
       append: save,
       update: save,
     };
-  }, [aui]);
+  }, [aui, store]);
   return useMemo(() => ({ history }), [history]);
 }
 
 /**
- * The chat list of the AI panel, stored per notes folder by the backend.
- * `beforeDelete` stops the tool of a chat before the chat goes away; the
- * remote id is also the thread id of the model adapter.
+ * The chat list of the AI panel, with its chats in `store`. `beforeDelete`
+ * stops the tool of a chat before the chat goes away; the remote id is also
+ * the thread id of the model adapter.
  */
 export function createChatListAdapter(
   storeKey: string,
+  store: ChatStore,
   beforeDelete: (id: string) => void,
 ): RemoteThreadListAdapter {
   return {
     storeKey,
     async list() {
-      return { threads: (await listChats()).map(metadata) };
+      return { threads: (await store.list()).map(metadata) };
     },
     async initialize(_localId, options) {
-      const chat = await createChat(options?.custom);
+      const chat = await store.create(options?.custom);
       return { remoteId: chat.id };
     },
-    rename: renameChat,
-    updateCustom: setChatCustom,
-    archive: (id) => setChatArchived(id, true),
-    unarchive: (id) => setChatArchived(id, false),
+    rename: store.rename,
+    updateCustom: store.setCustom,
+    archive: (id) => store.setArchived(id, true),
+    unarchive: (id) => store.setArchived(id, false),
     delete(id) {
       beforeDelete(id);
-      return deleteChat(id);
+      return store.delete(id);
     },
     async fetch(id) {
-      return metadata(await getChat(id));
+      return metadata(await store.get(id));
     },
     // assistant-ui expects the adapter to store the title it streams.
     async generateTitle(remoteId, messages) {
       const title = chatTitle(messages);
-      await renameChat(remoteId, title);
+      await store.rename(remoteId, title);
       return createAssistantStream((controller) => {
         controller.appendText(title);
       });
     },
-    unstable_useAdapters: useChatHistory,
+    unstable_useAdapters: () => useChatHistory(store),
   };
 }

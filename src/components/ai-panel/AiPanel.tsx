@@ -13,6 +13,7 @@ import {
 import { cn } from "../../lib/utils";
 import { useNotesActions } from "../../context/NotesContext";
 import { createCheckpoint } from "../../services/checkpoints";
+import { folderChatStore, memoryChatStore } from "../../services/aiChats";
 import { ArrowLeftIcon, ListIcon, PlusIcon, TrashIcon, XIcon } from "../icons";
 import { createChatAdapter } from "./chatModelAdapter";
 import { createChatListAdapter } from "./chatThreadList";
@@ -63,8 +64,9 @@ export const AiPanel = memo(function AiPanel({
 });
 
 /**
- * The AI chat panel of a file window: chats about its file, kept in memory,
- * without tools. Changes reach the file only through the editor.
+ * The AI chat panel of a file window: chats about its file, kept in memory
+ * while the window is open, without tools. Changes reach the file only
+ * through the editor.
  */
 export const FileAiPanel = memo(function FileAiPanel({
   editor,
@@ -80,7 +82,12 @@ export const FileAiPanel = memo(function FileAiPanel({
   const { chatModel, context, selectionLabel, adapter } = useChatSetup(editor, file, {
     tools: false,
   });
-  const runtime = useLocalRuntime(adapter);
+  const listAdapter = useMemo(
+    () => createChatListAdapter("file-window", memoryChatStore(), adapter.close),
+    [adapter],
+  );
+  const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
+  const runtime = useRemoteThreadListRuntime({ runtimeHook, adapter: listAdapter });
   const value = useMemo(
     () => ({ scope: "file" as const, editor, chatModel, context, restore: null }),
     [editor, chatModel, context],
@@ -91,7 +98,7 @@ export const FileAiPanel = memo(function FileAiPanel({
       <AssistantRuntimeProvider runtime={runtime}>
         <PanelContext.Provider value={value}>
           <SelectionLabelContext.Provider value={selectionLabel}>
-            <PanelBody scope="file" onClose={onClose} onNewChat={adapter.closeAll} />
+            <PanelBody scope="file" onClose={onClose} />
           </SelectionLabelContext.Provider>
         </PanelContext.Provider>
       </AssistantRuntimeProvider>
@@ -177,7 +184,7 @@ function FolderChatPanel({
   });
 
   const listAdapter = useMemo(
-    () => createChatListAdapter(folder, adapter.close),
+    () => createChatListAdapter(folder, folderChatStore, adapter.close),
     [folder, adapter],
   );
   const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
@@ -224,21 +231,14 @@ function PanelHeader({
   );
 }
 
-/**
- * Memoized: the selection label changes often and only the badges show it.
- * In the notes folder, the chats are saved and a button shows their list.
- * `onNewChat` runs when a new chat starts.
- */
+/** Memoized: the selection label changes often and only the badges show it. */
 const PanelBody = memo(function PanelBody({
   scope,
   onClose,
-  onNewChat,
 }: {
   scope: PanelScope;
   onClose: () => void;
-  onNewChat?: () => void;
 }) {
-  const hasChatList = scope === "folder";
   const [showHistory, setShowHistory] = useState(false);
   const title = useAuiState((s) => s.threadListItem.title);
   useAuiEvent("thread.historyWriteError", () => toast.error("Could not save the chat."));
@@ -246,29 +246,20 @@ const PanelBody = memo(function PanelBody({
   return (
     <>
       <PanelHeader
-        // Chats in memory have no titles.
-        title={showHistory ? "Chats" : hasChatList ? title || "New chat" : "AI chat"}
+        title={showHistory ? "Chats" : title || "New chat"}
         onClose={onClose}
       >
-        {hasChatList && (
-          <PanelIconButton
-            label={showHistory ? "Back to the chat" : "Show chats"}
-            onClick={() => setShowHistory((show) => !show)}
-          >
-            {showHistory ? (
-              <ArrowLeftIcon className="w-4 h-4" />
-            ) : (
-              <ListIcon className="w-4 h-4" />
-            )}
-          </PanelIconButton>
-        )}
-        <ThreadListPrimitive.New
-          asChild
-          onClick={() => {
-            setShowHistory(false);
-            onNewChat?.();
-          }}
+        <PanelIconButton
+          label={showHistory ? "Back to the chat" : "Show chats"}
+          onClick={() => setShowHistory((show) => !show)}
         >
+          {showHistory ? (
+            <ArrowLeftIcon className="w-4 h-4" />
+          ) : (
+            <ListIcon className="w-4 h-4" />
+          )}
+        </PanelIconButton>
+        <ThreadListPrimitive.New asChild onClick={() => setShowHistory(false)}>
           <PanelIconButton label="New chat">
             <PlusIcon className="w-4 h-4" />
           </PanelIconButton>
@@ -283,7 +274,7 @@ const PanelBody = memo(function PanelBody({
   );
 });
 
-/** All chats of the notes folder, the chat with the newest message first. */
+/** All chats of the panel, the chat with the newest message first. */
 function ChatHistory({ onOpen }: { onOpen: () => void }) {
   const empty = useAuiState((s) => !s.threads.isLoading && s.threads.threadIds.length === 0);
   if (empty) return <p className="p-4 text-sm text-text-muted">No chats yet.</p>;
