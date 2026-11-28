@@ -14,6 +14,12 @@ describe("continuesSession", () => {
     expect(continuesSession(session, "pi", "write", ["u1b"])).toBe(false);
   });
 
+  it("continues a session without tools, and starts again when tools come", () => {
+    const plain = { provider: "pi" as const, tools: undefined, seen: ["u1", "a1"] };
+    expect(continuesSession(plain, "pi", undefined, ["u1", "a1", "u2"])).toBe(true);
+    expect(continuesSession(plain, "pi", "read", ["u1", "a1", "u2"])).toBe(false);
+  });
+
   it("starts again for another tool, other tool access, or without a session", () => {
     expect(continuesSession(session, "claude", "write", ["u1", "a1", "u2"])).toBe(false);
     expect(continuesSession(session, "pi", "read", ["u1", "a1", "u2"])).toBe(false);
@@ -22,6 +28,11 @@ describe("continuesSession", () => {
 });
 
 describe("buildChatPrompt", () => {
+  it("leaves out the path of a note without one", () => {
+    const prompt = buildChatPrompt({ history: [], message: "Hi", notes: [{ title: "Untitled", path: "", content: "x" }] });
+    expect(prompt).toBe('<note title="Untitled">\nx\n</note>\n\nHi');
+  });
+
   it("lists mentioned folders as escaped paths", () => {
     const prompt = buildChatPrompt({ history: [], message: "Sum up", notes: [], folders: ["work", 'a"<b>'] });
     expect(prompt).toBe(

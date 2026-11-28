@@ -10,6 +10,11 @@ import type { ChatNote } from "./chatPrompt";
 export interface PanelNote {
   id: string;
   title: string;
+  /**
+   * The file path, for a file outside the notes folder (empty for an unsaved
+   * file). Else the id with `.md`.
+   */
+  path?: string;
 }
 
 export interface ChatContextState {
@@ -96,10 +101,11 @@ export function useChatContext(
     const editorReady = state.editor && !state.editor.isDestroyed ? state.editor : null;
     const note = state.includeActiveNote ? state.activeNote : null;
     const notes: ChatNote[] = [];
-    if (note) {
+    // A file outside the notes folder is only in its editor.
+    if (note && (editorReady || note.path === undefined)) {
       notes.push({
         title: note.title,
-        path: notePath(note.id),
+        path: note.path ?? notePath(note.id),
         content: editorReady
           ? documentMarkdown(editorReady)
           : (await readNote(note.id)).content,

@@ -19,7 +19,7 @@ import { createChatListAdapter } from "./chatThreadList";
 import { ChatThread } from "./ChatThread";
 import { PanelIconButton } from "./PanelIconButton";
 import { PanelResizeHandle } from "./PanelResizeHandle";
-import { PanelContext, SelectionLabelContext } from "./panelContext";
+import { PanelContext, SelectionLabelContext, type PanelScope } from "./panelContext";
 import { useChatContext, type PanelNote } from "./useChatContext";
 import { useChatModel } from "./useChatModel";
 import { useFileRestore } from "./useFileRestore";
@@ -43,18 +43,9 @@ export const AiPanel = memo(function AiPanel({
   onClose,
 }: AiPanelProps) {
   return (
-    <aside
-      data-ai-panel
-      aria-label="AI chat"
-      className={cn(
-        "relative h-full shrink-0 flex-col bg-bg border-l border-border",
-        hidden ? "hidden" : "flex",
-      )}
-      style={{ width: "var(--ai-panel-width)" }}
-    >
-      <PanelResizeHandle />
+    <PanelFrame hidden={hidden}>
       {notesFolder ? (
-        <ChatPanel
+        <FolderChatPanel
           key={notesFolder}
           folder={notesFolder}
           editor={editor}
@@ -67,21 +58,70 @@ export const AiPanel = memo(function AiPanel({
           <p className="p-4 text-sm text-text-muted">Open a notes folder to use chats.</p>
         </>
       )}
-    </aside>
+    </PanelFrame>
   );
 });
 
-function ChatPanel({
-  folder,
+/**
+ * The AI chat panel of a file window: chats about its file, kept in memory,
+ * without tools. Changes reach the file only through the editor.
+ */
+export const FileAiPanel = memo(function FileAiPanel({
   editor,
-  activeNote,
+  file,
+  hidden,
   onClose,
 }: {
-  folder: string;
   editor: TiptapEditor | null;
-  activeNote: PanelNote | null;
+  file: PanelNote | null;
+  hidden: boolean;
   onClose: () => void;
 }) {
+  const { chatModel, context, selectionLabel, adapter } = useChatSetup(editor, file, {
+    tools: false,
+  });
+  const runtime = useLocalRuntime(adapter);
+  const value = useMemo(
+    () => ({ scope: "file" as const, editor, chatModel, context, restore: null }),
+    [editor, chatModel, context],
+  );
+
+  return (
+    <PanelFrame hidden={hidden}>
+      <AssistantRuntimeProvider runtime={runtime}>
+        <PanelContext.Provider value={value}>
+          <SelectionLabelContext.Provider value={selectionLabel}>
+            <PanelBody scope="file" onClose={onClose} onNewChat={adapter.closeAll} />
+          </SelectionLabelContext.Provider>
+        </PanelContext.Provider>
+      </AssistantRuntimeProvider>
+    </PanelFrame>
+  );
+});
+
+function PanelFrame({ hidden, children }: { hidden: boolean; children: React.ReactNode }) {
+  return (
+    <aside
+      data-ai-panel
+      aria-label="AI chat"
+      className={cn(
+        "relative h-full shrink-0 flex-col bg-bg border-l border-border",
+        hidden ? "hidden" : "flex",
+      )}
+      style={{ width: "var(--ai-panel-width)" }}
+    >
+      <PanelResizeHandle />
+      {children}
+    </aside>
+  );
+}
+
+/** The model choice, the context badges and the chat adapter of a panel. */
+function useChatSetup(
+  editor: TiptapEditor | null,
+  activeNote: PanelNote | null,
+  options: { beforeTurn?: () => Promise<string | null>; tools?: boolean },
+) {
   const chatModel = useChatModel();
   const [context, selectionLabel] = useChatContext(editor, activeNote);
 
@@ -97,6 +137,32 @@ function ChatPanel({
     if (chatModel.ready) settingsLoaded.resolve();
   }, [chatModel.ready, settingsLoaded]);
   const { read } = context;
+  const { beforeTurn, tools } = options;
+  const adapter = useMemo(
+    () =>
+      createChatAdapter({
+        getSettings: () => settingsLoaded.promise.then(() => settingsRef.current),
+        readContext: read,
+        beforeTurn,
+        tools,
+      }),
+    [read, settingsLoaded, beforeTurn, tools],
+  );
+  useEffect(() => () => adapter.closeAll(), [adapter]);
+  return { chatModel, context, selectionLabel, adapter };
+}
+
+function FolderChatPanel({
+  folder,
+  editor,
+  activeNote,
+  onClose,
+}: {
+  folder: string;
+  editor: TiptapEditor | null;
+  activeNote: PanelNote | null;
+  onClose: () => void;
+}) {
   const { savePendingEdits } = useNotesActions();
   // Before each turn: save the open note, then a checkpoint of the folder.
   const beforeTurn = useCallback(async () => {
@@ -106,16 +172,9 @@ function ChatPanel({
       return null;
     });
   }, [savePendingEdits]);
-  const adapter = useMemo(
-    () =>
-      createChatAdapter({
-        getSettings: () => settingsLoaded.promise.then(() => settingsRef.current),
-        readContext: read,
-        beforeTurn,
-      }),
-    [read, settingsLoaded, beforeTurn],
-  );
-  useEffect(() => () => adapter.closeAll(), [adapter]);
+  const { chatModel, context, selectionLabel, adapter } = useChatSetup(editor, activeNote, {
+    beforeTurn,
+  });
 
   const listAdapter = useMemo(
     () => createChatListAdapter(folder, adapter.close),
@@ -127,7 +186,7 @@ function ChatPanel({
   const isRunning = useCallback(() => runtime.thread.getState().isRunning, [runtime]);
   const { restore, dialog: restoreDialog } = useFileRestore(activeNote?.id ?? null, isRunning);
   const value = useMemo(
-    () => ({ editor, chatModel, context, restore }),
+    () => ({ scope: "folder" as const, editor, chatModel, context, restore }),
     [editor, chatModel, context, restore],
   );
 
@@ -135,7 +194,7 @@ function ChatPanel({
     <AssistantRuntimeProvider runtime={runtime}>
       <PanelContext.Provider value={value}>
         <SelectionLabelContext.Provider value={selectionLabel}>
-          <PanelBody onClose={onClose} />
+          <PanelBody scope="folder" onClose={onClose} />
           {restoreDialog}
         </SelectionLabelContext.Provider>
       </PanelContext.Provider>
@@ -165,8 +224,21 @@ function PanelHeader({
   );
 }
 
-/** Memoized: the selection label changes often and only the badges show it. */
-const PanelBody = memo(function PanelBody({ onClose }: { onClose: () => void }) {
+/**
+ * Memoized: the selection label changes often and only the badges show it.
+ * In the notes folder, the chats are saved and a button shows their list.
+ * `onNewChat` runs when a new chat starts.
+ */
+const PanelBody = memo(function PanelBody({
+  scope,
+  onClose,
+  onNewChat,
+}: {
+  scope: PanelScope;
+  onClose: () => void;
+  onNewChat?: () => void;
+}) {
+  const hasChatList = scope === "folder";
   const [showHistory, setShowHistory] = useState(false);
   const title = useAuiState((s) => s.threadListItem.title);
   useAuiEvent("thread.historyWriteError", () => toast.error("Could not save the chat."));
@@ -174,20 +246,29 @@ const PanelBody = memo(function PanelBody({ onClose }: { onClose: () => void }) 
   return (
     <>
       <PanelHeader
-        title={showHistory ? "Chats" : title || "New chat"}
+        // Chats in memory have no titles.
+        title={showHistory ? "Chats" : hasChatList ? title || "New chat" : "AI chat"}
         onClose={onClose}
       >
-        <PanelIconButton
-          label={showHistory ? "Back to the chat" : "Show chats"}
-          onClick={() => setShowHistory((show) => !show)}
+        {hasChatList && (
+          <PanelIconButton
+            label={showHistory ? "Back to the chat" : "Show chats"}
+            onClick={() => setShowHistory((show) => !show)}
+          >
+            {showHistory ? (
+              <ArrowLeftIcon className="w-4 h-4" />
+            ) : (
+              <ListIcon className="w-4 h-4" />
+            )}
+          </PanelIconButton>
+        )}
+        <ThreadListPrimitive.New
+          asChild
+          onClick={() => {
+            setShowHistory(false);
+            onNewChat?.();
+          }}
         >
-          {showHistory ? (
-            <ArrowLeftIcon className="w-4 h-4" />
-          ) : (
-            <ListIcon className="w-4 h-4" />
-          )}
-        </PanelIconButton>
-        <ThreadListPrimitive.New asChild onClick={() => setShowHistory(false)}>
           <PanelIconButton label="New chat">
             <PlusIcon className="w-4 h-4" />
           </PanelIconButton>
@@ -196,7 +277,7 @@ const PanelBody = memo(function PanelBody({ onClose }: { onClose: () => void }) 
       {showHistory ? (
         <ChatHistory onOpen={() => setShowHistory(false)} />
       ) : (
-        <ChatThread />
+        <ChatThread scope={scope} />
       )}
     </>
   );

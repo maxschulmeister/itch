@@ -7,7 +7,8 @@ const NOTE_BUDGET_CHARS = 24_000;
 /** The CLI session of a chat: its tool, tool access, and the message ids it has seen. */
 export interface ChatSession {
   provider: AiProvider;
-  tools: AiToolAccess;
+  /** Undefined: no tools. */
+  tools: AiToolAccess | undefined;
   seen: string[];
 }
 
@@ -93,9 +94,9 @@ export function buildChatPrompt({
     );
   }
   for (const note of notes) {
-    parts.push(
-      `<note title="${attribute(note.title)}" path="${attribute(note.path)}">\n${shorten(note.content)}\n</note>`,
-    );
+    // An unsaved file has no path that means something.
+    const path = note.path ? ` path="${attribute(note.path)}"` : "";
+    parts.push(`<note title="${attribute(note.title)}"${path}>\n${shorten(note.content)}\n</note>`);
   }
   // Only the paths: the agent reads the notes with its tools.
   if (folders.length > 0) {

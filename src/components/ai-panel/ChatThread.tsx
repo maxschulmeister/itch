@@ -13,9 +13,10 @@ import {
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import remarkGfm from "remark-gfm";
+import { closeHistory } from "@tiptap/pm/history";
 import { cn } from "../../lib/utils";
 import { openExternalLink } from "../../lib/url";
-import { useNotesData } from "../../context/NotesContext";
+import { useOptionalNotesData } from "../../context/NotesContext";
 import { AI_PROVIDERS, providerName, thinkingLabel } from "../../services/inlineAi";
 import {
   ArrowBackUpIcon,
@@ -38,17 +39,19 @@ import { applyMarkdown } from "../editor/AiAssist";
 import { ChangedFiles } from "./ChangedFiles";
 import { messageCheckpoint, messageText } from "./chatPrompt";
 import { noteFolders } from "../../lib/folderTree";
-import { SelectionLabelContext, usePanel } from "./panelContext";
+import { SelectionLabelContext, usePanel, type PanelScope } from "./panelContext";
 import { PanelIconButton } from "./PanelIconButton";
 
 /** The open chat: its messages and the composer. */
-export function ChatThread() {
+export function ChatThread({ scope }: { scope: PanelScope }) {
   return (
     <ThreadPrimitive.Root className="flex-1 min-h-0 flex flex-col">
       <ThreadPrimitive.Viewport className="relative flex-1 min-h-0 overflow-y-auto px-3 pt-3 flex flex-col">
         <AuiIf condition={(s) => s.thread.isEmpty}>
           <p className="m-auto max-w-56 text-center text-sm text-text-muted">
-            Ask about the open note, a selection, or other notes and folders with [[.
+            {scope === "folder"
+              ? "Ask about the open note, a selection, or other notes and folders with [[."
+              : "Ask about this file or a selection."}
           </p>
         </AuiIf>
         <div className="flex flex-col gap-4 pb-4">
@@ -191,7 +194,7 @@ const ToolCall = memo(function ToolCall({
   isError: boolean;
   running: boolean;
 }) {
-  const { notesFolder } = useNotesData();
+  const notesFolder = useOptionalNotesData()?.notesFolder ?? null;
   const [open, setOpen] = useState(false);
   const detail = toolDetail(args, notesFolder);
   const state = running ? "running" : result === undefined ? "stopped" : isError ? "failed" : "done";
@@ -265,16 +268,22 @@ function AssistantMessage() {
 }
 
 function AssistantActions() {
-  const { editor, context, restore } = usePanel();
+  const { scope, editor, context, restore } = usePanel();
   const actionBarClass = useActionBarClass();
   const text = useAuiState((s) => messageText(s.message));
   const checkpoint = useAuiState((s) => messageCheckpoint(s.message));
   const [copied, setCopied] = useState(false);
   const running = useAuiState((s) => s.thread.isRunning);
-  const apply = (replace: boolean) => {
+  const apply = (target: "cursor" | "selection" | "file") => {
     if (!editor || editor.isDestroyed || !editor.isEditable || !text.trim()) return;
     const { from, to } = editor.state.selection;
-    applyMarkdown(editor, replace ? { from, to } : { from: to, to }, text, replace ? "replace" : "insert");
+    if (target === "cursor") applyMarkdown(editor, { from: to, to }, text, "insert");
+    else if (target === "selection") applyMarkdown(editor, { from, to }, text, "replace");
+    else {
+      // Its own undo step, also right after an edit: Cmd+Z is the way back.
+      editor.view.dispatch(closeHistory(editor.state.tr));
+      applyMarkdown(editor, { from: 0, to: editor.state.doc.content.size }, text, "replace");
+    }
   };
 
   return (
@@ -293,17 +302,24 @@ function AssistantActions() {
       >
         {copied ? <CheckIcon className="w-3.5 h-3.5" /> : <CopyIcon className="w-3.5 h-3.5" />}
       </PanelIconButton>
-      <PanelIconButton label="Insert at the cursor" disabled={!editor || !text} onClick={() => apply(false)}>
+      <PanelIconButton label="Insert at the cursor" disabled={!editor || !text} onClick={() => apply("cursor")}>
         <ArrowDownToLineIcon className="w-3.5 h-3.5" />
       </PanelIconButton>
-      <PanelIconButton
-        label="Replace the selection"
-        disabled={!context.hasSelection || !text}
-        onClick={() => apply(true)}
-      >
-        <ReplaceIcon className="w-3.5 h-3.5" />
-      </PanelIconButton>
-      {checkpoint && (
+      {/* In a file window, the answer can replace the whole file: Cmd+Z undoes it. */}
+      {scope === "file" && !context.hasSelection ? (
+        <PanelIconButton label="Replace the whole file" disabled={!editor || !text} onClick={() => apply("file")}>
+          <ReplaceIcon className="w-3.5 h-3.5" />
+        </PanelIconButton>
+      ) : (
+        <PanelIconButton
+          label="Replace the selection"
+          disabled={!context.hasSelection || !text}
+          onClick={() => apply("selection")}
+        >
+          <ReplaceIcon className="w-3.5 h-3.5" />
+        </PanelIconButton>
+      )}
+      {checkpoint && restore && (
         <PanelIconButton
           label="Restore the files from before this answer"
           disabled={running || restore.restoring}
@@ -372,10 +388,11 @@ type Mention = { folder: string } | { id: string; title: string };
  * composer. Folders need some text. Notes keep up to half of the list.
  */
 function useMentionMatches(text: string): Mention[] | null {
-  const { notes } = useNotesData();
+  // A file window has no notes to mention.
+  const notes = useOptionalNotesData()?.notes;
   const query = MENTION_PATTERN.exec(text)?.[1];
   return useMemo(() => {
-    if (query === undefined) return null;
+    if (query === undefined || !notes) return null;
     const needle = query.trim().toLowerCase();
     const titles = notes.filter((note) => note.title.toLowerCase().includes(needle));
     const folders = needle
@@ -390,7 +407,7 @@ function useMentionMatches(text: string): Mention[] | null {
 
 function Composer() {
   const aui = useAui();
-  const { context } = usePanel();
+  const { scope, context } = usePanel();
   const text = useAuiState((s) => s.composer.text);
   const matches = useMentionMatches(text);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -460,11 +477,14 @@ function Composer() {
         placeholder="Ask AI…"
         rows={1}
         aria-label="Message"
-        role="combobox"
-        aria-expanded={open}
-        aria-autocomplete="list"
-        aria-controls={open ? "ai-mention-list" : undefined}
-        aria-activedescendant={open ? `ai-mention-${index}` : undefined}
+        // Only the notes folder has notes and folders to mention.
+        {...(scope === "folder" && {
+          role: "combobox",
+          "aria-expanded": open,
+          "aria-autocomplete": "list" as const,
+          "aria-controls": open ? "ai-mention-list" : undefined,
+          "aria-activedescendant": open ? `ai-mention-${index}` : undefined,
+        })}
         onKeyDown={onKeyDown}
         cancelOnEscape={!open}
         className="max-h-40 min-h-9 w-full resize-none bg-transparent px-1 text-sm text-text outline-none placeholder:text-text-muted"
@@ -510,7 +530,7 @@ function Badge({ label, onRemove, removeLabel }: { label: string; onRemove: () =
 
 /** What the AI gets with the next message. */
 function ContextBadges() {
-  const { context } = usePanel();
+  const { scope, context } = usePanel();
   const selectionLabel = useContext(SelectionLabelContext);
   const { activeNote, includeActiveNote, mentions, folders } = context;
   if (!activeNote && mentions.length === 0 && folders.length === 0 && !selectionLabel) return null;
@@ -529,7 +549,7 @@ function ContextBadges() {
             onClick={() => context.setIncludeActiveNote(true)}
             className="rounded-md border border-dashed border-border px-2 text-xs text-text-muted hover:text-text cursor-pointer"
           >
-            + Open note
+            {scope === "folder" ? "+ Open note" : "+ This file"}
           </button>
         ))}
       {selectionLabel && (

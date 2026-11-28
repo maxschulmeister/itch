@@ -54,7 +54,7 @@ function ChangedFilesList({ checkpoint }: { checkpoint: string }) {
     return () => {
       current = false;
     };
-  }, [checkpoint, running, opened, restore.version]);
+  }, [checkpoint, running, opened, restore?.version]);
 
   if (changes.length === 0) return null;
 

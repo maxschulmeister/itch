@@ -4,12 +4,20 @@ import type { ChatContextState } from "./useChatContext";
 import type { FileRestore } from "./useFileRestore";
 import type { ChatModel } from "./useChatModel";
 
+/**
+ * `folder`: the notes folder, with chat history, checkpoints, tools and
+ * mentions. `file`: a file window, with chats about its file only.
+ */
+export type PanelScope = "folder" | "file";
+
 export interface PanelContextValue {
-  /** The editor of the open note. Null without an open note. */
+  scope: PanelScope;
+  /** The editor of the open note or file. Null without one. */
   editor: TiptapEditor | null;
   chatModel: ChatModel;
   context: ChatContextState;
-  restore: FileRestore;
+  /** Null without checkpoints, as in a file window. */
+  restore: FileRestore | null;
 }
 
 export const PanelContext = createContext<PanelContextValue | null>(null);

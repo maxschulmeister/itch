@@ -931,6 +931,11 @@ export function NotesProvider({
   );
 }
 
+/** The notes data, or null outside a `NotesProvider`, as in a file window. */
+export function useOptionalNotesData() {
+  return useContext(NotesDataContext);
+}
+
 // Hook to get notes data (subscribes to data changes)
 export function useNotesData() {
   const context = useContext(NotesDataContext);

@@ -1,4 +1,5 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback, useRef, useEffect, useMemo } from "react";
+import type { Editor as TiptapEditor } from "@tiptap/react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { message } from "@tauri-apps/plugin-dialog";
@@ -7,6 +8,8 @@ import { Editor, type PreviewModeData } from "../editor/Editor";
 import { openSettingsWindow } from "../../services/settings";
 import * as filesService from "../../services/files";
 import { getNotesFolder } from "../../services/notes";
+import { FileAiPanel } from "../ai-panel/AiPanel";
+import { useAiPanelToggle } from "../ai-panel/useAiPanelToggle";
 
 interface PreviewAppProps {
   filePath: string;
@@ -43,6 +46,24 @@ export function PreviewApp({
   const [reloadVersion, setReloadVersion] = useState(0);
   const [focusMode, setFocusMode] = useState(false);
   const recentlySavedRef = useRef(false);
+  const [editor, setEditor] = useState<TiptapEditor | null>(null);
+  const {
+    open: aiPanelOpen,
+    mounted: aiPanelMounted,
+    toggle: toggleAiPanel,
+  } = useAiPanelToggle({ remember: false, focusMode, editor });
+  // The file that the AI chat sees, once the editor shows it. An untitled
+  // file is in the app data until it is saved: its path means nothing.
+  // `untitledRef` is no dependency: a save clears it before it changes
+  // `filePath`.
+  const loaded = content !== null;
+  const chatFile = useMemo(
+    () =>
+      editor && loaded
+        ? { id: filePath, title, path: untitledRef.current ? "" : filePath }
+        : null,
+    [editor, loaded, filePath, title],
+  );
 
   // Load file on mount
   useEffect(() => {
@@ -207,6 +228,13 @@ export function PreviewApp({
         return;
       }
 
+      // Cmd+Shift+J: Toggle the AI chat
+      if (modKey && e.shiftKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        toggleAiPanel();
+        return;
+      }
+
       // Cmd+Shift+M: Toggle markdown source mode
       if (modKey && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
@@ -270,7 +298,7 @@ export function PreviewApp({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [focusMode, reload, saveFile]);
+  }, [focusMode, reload, saveFile, toggleAiPanel]);
 
   // "Save to folder" needs a library; check again on focus, because it can change
   const [hasLibrary, setHasLibrary] = useState(false);
@@ -324,14 +352,24 @@ export function PreviewApp({
   };
 
   return (
-    <div className="h-full min-h-0 flex flex-col bg-bg text-text">
+    <div className="h-full min-h-0 flex bg-bg text-text overflow-hidden">
       <Editor
         focusMode={focusMode}
         previewMode={previewData}
         onSaveToFolder={hasLibrary ? handleSaveToFolder : undefined}
         saveToFolderDisabled={isSaving}
         onOpenSettings={openSettingsWindow}
+        onEditorReady={setEditor}
+        onAskAi={toggleAiPanel}
       />
+      {aiPanelMounted && (
+        <FileAiPanel
+          editor={chatFile ? editor : null}
+          file={chatFile}
+          hidden={!aiPanelOpen || focusMode}
+          onClose={toggleAiPanel}
+        />
+      )}
     </div>
   );
 }

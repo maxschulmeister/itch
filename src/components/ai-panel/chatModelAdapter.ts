@@ -91,6 +91,7 @@ export function createChatAdapter({
   getSettings,
   readContext,
   beforeTurn,
+  tools: withTools = true,
 }: {
   /** Resolves when the AI settings are loaded. */
   getSettings: () => Promise<ChatRunSettings>;
@@ -100,6 +101,8 @@ export function createChatAdapter({
    * of the notes folder, or null without checkpoints.
    */
   beforeTurn?: () => Promise<string | null>;
+  /** False: the chat gets no tools, as in a file window. */
+  tools?: boolean;
 }): ChatAdapter {
   const sessions = new Map<string, Session>();
 
@@ -141,7 +144,7 @@ export function createChatAdapter({
       // The answer gets its checkpoint at once, also when it ends early.
       if (metadata) yield { metadata, content: [] };
       // Changes to files only with a checkpoint to restore them.
-      const tools = checkpoint ? "write" : "read";
+      const tools = withTools ? (checkpoint ? "write" : "read") : undefined;
 
       const ids = messages.map((message) => message.id);
       const continues = continuesSession(sessions.get(threadId), provider, tools, ids);

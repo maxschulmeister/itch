@@ -1,5 +1,5 @@
 import { test as base, expect, type Page } from "@playwright/test";
-import { Native } from "./native";
+import { FILE_PATH, FILE_TEXT, Native } from "./native";
 
 const test = base.extend<{ native: Native }>({
   native: async ({}, use) => {
@@ -370,4 +370,59 @@ test("stored chats are listed after a reload and open with their messages", asyn
   await panel.getByRole("button", { name: "Remember this" }).click();
 
   await expect(panel.getByText("Stored answer.")).toBeVisible();
+});
+
+test("the file window has the chat too: about its file, without tools or history", async ({ page, native }) => {
+  await page.addInitScript(() => localStorage.setItem("itch.aiPanel.open", "true"));
+  await native.openFileWindow(page);
+  const editor = page.locator(".ProseMirror");
+  const panel = page.getByRole("complementary", { name: "AI chat" });
+  // The library remembers the open panel; a file window starts closed.
+  await expect(panel).toBeHidden();
+  await page.keyboard.press("ControlOrMeta+Shift+J");
+  await expect(panel).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+Shift+J");
+  await expect(panel).toBeHidden();
+  expect(await page.evaluate(() => localStorage.getItem("itch.aiPanel.open"))).toBe("true");
+
+  await page.getByRole("button", { name: /^Ask AI/ }).click();
+  const input = panel.getByRole("textbox", { name: "Message" });
+  await expect(input).toBeFocused();
+  await expect(panel.getByRole("heading", { name: "AI chat" })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Show chats" })).toHaveCount(0);
+  // No notes to mention.
+  await input.fill("[[No");
+  await expect(panel.getByRole("listbox")).toHaveCount(0);
+  native.aiReplies.push(answer("# Note\n\nA shorter text."));
+
+  await input.fill("Make it shorter");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("A shorter text.")).toBeVisible();
+
+  const { request } = native.aiPrompts[0];
+  expect(request.kind).toBe("chat");
+  expect(request.tools).toBeUndefined();
+  expect(request.instruction).toContain(`<note title="Note" path="${FILE_PATH}">`);
+  expect(request.instruction).toContain(FILE_TEXT);
+  expect(native.count("ai_checkpoint_create")).toBe(0);
+
+  // Without a selection, the answer can replace the whole file text; Cmd+Z undoes it.
+  await panel.getByRole("button", { name: "Replace the whole file" }).click();
+  await expect(editor).toContainText("A shorter text.");
+  await expect(editor).not.toContainText(FILE_TEXT);
+  await expect(editor).toBeFocused();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(editor).toContainText(FILE_TEXT);
+  // With a selection, it replaces the selection.
+  await editor.getByText(FILE_TEXT).click();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Shift+Home");
+  await expect(panel.getByRole("button", { name: "Replace the selection" })).toBeEnabled();
+  await expect(panel.getByRole("button", { name: "Replace the whole file" })).toHaveCount(0);
+
+  // A new chat stops the tool of the old one: the old chat cannot be reached again.
+  await panel.getByRole("button", { name: "New chat" }).click();
+  await expect.poll(() => native.aiCloses.length).toBe(1);
+  await expect(panel.getByText("A shorter text.")).toHaveCount(0);
+  await expect(panel.getByText("Ask about this file or a selection.")).toBeVisible();
 });

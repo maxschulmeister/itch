@@ -10,7 +10,7 @@ import { SidebarResizeHandle } from "./components/layout/SidebarResizeHandle";
 import { SIDEBAR_DEFAULT_PX } from "./lib/sidebar";
 import { Editor } from "./components/editor/Editor";
 import { AiPanel } from "./components/ai-panel/AiPanel";
-import { restoreAiPanelWidth } from "./components/ai-panel/PanelResizeHandle";
+import { useAiPanelToggle } from "./components/ai-panel/useAiPanelToggle";
 import type { Editor as TiptapEditor } from "@tiptap/react";
 import { StartScreen } from "./components/layout/StartScreen";
 import { CommandPalette } from "./components/command-palette/CommandPalette";
@@ -23,8 +23,6 @@ import { listen } from "@tauri-apps/api/event";
 import * as filesService from "./services/files";
 import { openSettingsWindow } from "./services/settings";
 import { isMac, isWindows } from "./lib/platform";
-
-const AI_PANEL_OPEN_KEY = "itch.aiPanel.open";
 
 // Detect the window mode from URL search params
 function getWindowMode(): {
@@ -72,17 +70,11 @@ function AppContent() {
   const [focusMode, setFocusMode] = useState(false);
   const editorRef = useRef<TiptapEditor | null>(null);
   const [editor, setEditor] = useState<TiptapEditor | null>(null);
-  const [aiPanelOpen, setAiPanelOpen] = useState(() => {
-    restoreAiPanelWidth();
-    return localStorage.getItem(AI_PANEL_OPEN_KEY) === "true";
-  });
-  // The panel mounts when it first opens, then stays mounted while hidden,
-  // so a running answer continues.
-  const [aiPanelMounted, setAiPanelMounted] = useState(aiPanelOpen);
-  const aiPanelOpenRef = useRef(aiPanelOpen);
-  aiPanelOpenRef.current = aiPanelOpen;
-  const focusModeRef = useRef(focusMode);
-  focusModeRef.current = focusMode;
+  const {
+    open: aiPanelOpen,
+    mounted: aiPanelMounted,
+    toggle: toggleAiPanel,
+  } = useAiPanelToggle({ remember: true, focusMode, editor });
   // The note that the AI chat sees: the open note, not a connection document.
   const activeNoteId = activeConnectionDocument ? undefined : currentNote?.id;
   const activeNoteTitle = currentNote?.title ?? "";
@@ -94,23 +86,6 @@ function AppContent() {
   const handleEditorReady = useCallback((instance: TiptapEditor | null) => {
     editorRef.current = instance;
     setEditor(instance);
-  }, []);
-
-  const toggleAiPanel = useCallback(() => {
-    // Focus mode hides the panel: a toggle there would show no change.
-    if (focusModeRef.current) return;
-    const open = !aiPanelOpenRef.current;
-    localStorage.setItem(AI_PANEL_OPEN_KEY, String(open));
-    setAiPanelOpen(open);
-    if (open) {
-      setAiPanelMounted(true);
-      // After the panel shows: focus its message field.
-      requestAnimationFrame(() =>
-        document.querySelector<HTMLElement>("[data-ai-panel] textarea")?.focus(),
-      );
-    } else {
-      editorRef.current?.commands.focus();
-    }
   }, []);
 
   const toggleSidebar = useCallback(() => {

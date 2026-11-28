@@ -232,6 +232,16 @@ describe("chat model adapter", () => {
     expect(ai.prompts[1].request.instruction).toContain("<transcript>");
   });
 
+  it("sends no tools for a chat without tools", async () => {
+    const chat = createChatAdapter({
+      getSettings: () => Promise.resolve({ provider: "pi", model: "", thinking: "" }),
+      readContext: () => Promise.resolve({ notes: [] }),
+      tools: false,
+    });
+    await run(chat, options([message("u1", "user", "Hi")], "a1"));
+    expect(ai.prompts[ai.prompts.length - 1].request.tools).toBeUndefined();
+  });
+
   it("gives the tools write access only with a checkpoint", async () => {
     const turn = async (checkpoint: string | null) => {
       const chat = createChatAdapter({
