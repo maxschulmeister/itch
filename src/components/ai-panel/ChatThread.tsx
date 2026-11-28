@@ -26,6 +26,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
+  FolderIcon,
   NoteIcon,
   PencilIcon,
   RefreshCwIcon,
@@ -36,6 +37,7 @@ import { AiModelOptions, AiThinkingOptions, modelLabel } from "../ai/AiModelOpti
 import { applyMarkdown } from "../editor/AiAssist";
 import { ChangedFiles } from "./ChangedFiles";
 import { messageCheckpoint, messageText } from "./chatPrompt";
+import { noteFolders } from "../../lib/folderTree";
 import { SelectionLabelContext, usePanel } from "./panelContext";
 import { PanelIconButton } from "./PanelIconButton";
 
@@ -46,7 +48,7 @@ export function ChatThread() {
       <ThreadPrimitive.Viewport className="relative flex-1 min-h-0 overflow-y-auto px-3 pt-3 flex flex-col">
         <AuiIf condition={(s) => s.thread.isEmpty}>
           <p className="m-auto max-w-56 text-center text-sm text-text-muted">
-            Ask about the open note, a selection, or other notes with [[.
+            Ask about the open note, a selection, or other notes and folders with [[.
           </p>
         </AuiIf>
         <div className="flex flex-col gap-4 pb-4">
@@ -363,16 +365,26 @@ function EditComposer() {
 const MENTION_PATTERN = /\[\[([^\]\n]*)$/;
 const MENTION_LIMIT = 8;
 
-/** The notes that match the `[[` text at the end of the composer. */
-function useMentionMatches(text: string) {
+type Mention = { folder: string } | { id: string; title: string };
+
+/**
+ * The folders, then the notes, that match the `[[` text at the end of the
+ * composer. Folders need some text. Notes keep up to half of the list.
+ */
+function useMentionMatches(text: string): Mention[] | null {
   const { notes } = useNotesData();
   const query = MENTION_PATTERN.exec(text)?.[1];
   return useMemo(() => {
     if (query === undefined) return null;
     const needle = query.trim().toLowerCase();
-    return notes
-      .filter((note) => note.title.toLowerCase().includes(needle))
-      .slice(0, MENTION_LIMIT);
+    const titles = notes.filter((note) => note.title.toLowerCase().includes(needle));
+    const folders = needle
+      ? noteFolders(notes.map((note) => note.id))
+          .filter((folder) => `${folder}/`.toLowerCase().includes(needle))
+          .slice(0, MENTION_LIMIT - Math.min(titles.length, MENTION_LIMIT / 2))
+          .map((folder) => ({ folder }))
+      : [];
+    return [...folders, ...titles.slice(0, MENTION_LIMIT - folders.length)];
   }, [notes, query]);
 }
 
@@ -387,8 +399,9 @@ function Composer() {
   const open = !!matches && matches.length > 0 && dismissedText !== text;
   const index = Math.min(activeIndex, (matches?.length ?? 1) - 1);
 
-  const pick = (note: { id: string; title: string }) => {
-    context.addMention({ id: note.id, title: note.title });
+  const pick = (mention: Mention) => {
+    if ("folder" in mention) context.addFolder(mention.folder);
+    else context.addMention({ id: mention.id, title: mention.title });
     aui.composer().setText(text.replace(MENTION_PATTERN, ""));
     setActiveIndex(0);
   };
@@ -414,25 +427,32 @@ function Composer() {
         <ul
           id="ai-mention-list"
           role="listbox"
-          aria-label="Notes"
+          aria-label="Notes and folders"
           className="absolute bottom-full left-0 right-0 mb-1 max-h-60 overflow-y-auto rounded-lg border border-border bg-bg-elevated p-1 shadow-lg"
         >
-          {matches.map((note, i) => (
-            <li
-              key={note.id}
-              id={`ai-mention-${i}`}
-              role="option"
-              aria-selected={i === index}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                pick(note);
-              }}
-              className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-text cursor-pointer aria-selected:bg-bg-muted"
-            >
-              <NoteIcon className="w-3.5 h-3.5 shrink-0 text-text-muted" />
-              <span className="truncate">{note.title}</span>
-            </li>
-          ))}
+          {matches.map((mention, i) => {
+            const isFolder = "folder" in mention;
+            const Icon = isFolder ? FolderIcon : NoteIcon;
+            return (
+              <li
+                key={isFolder ? `folder:${mention.folder}` : `note:${mention.id}`}
+                id={`ai-mention-${i}`}
+                role="option"
+                aria-selected={i === index}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  pick(mention);
+                }}
+                className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-text cursor-pointer aria-selected:bg-bg-muted"
+              >
+                <span aria-hidden="true" className="flex shrink-0">
+                  <Icon className="w-3.5 h-3.5 text-text-muted" />
+                </span>
+                <span className="truncate">{isFolder ? `${mention.folder}/` : mention.title}</span>
+                {isFolder && <span className="sr-only"> (folder)</span>}
+              </li>
+            );
+          })}
         </ul>
       )}
       <ContextBadges />
@@ -492,8 +512,8 @@ function Badge({ label, onRemove, removeLabel }: { label: string; onRemove: () =
 function ContextBadges() {
   const { context } = usePanel();
   const selectionLabel = useContext(SelectionLabelContext);
-  const { activeNote, includeActiveNote, mentions } = context;
-  if (!activeNote && mentions.length === 0 && !selectionLabel) return null;
+  const { activeNote, includeActiveNote, mentions, folders } = context;
+  if (!activeNote && mentions.length === 0 && folders.length === 0 && !selectionLabel) return null;
   return (
     <div className="flex flex-wrap gap-1">
       {activeNote &&
@@ -525,6 +545,14 @@ function ContextBadges() {
           label={note.title}
           removeLabel={`Do not send ${note.title}`}
           onRemove={() => context.removeMention(note.id)}
+        />
+      ))}
+      {folders.map((folder) => (
+        <Badge
+          key={`folder:${folder}`}
+          label={`${folder}/`}
+          removeLabel={`Remove folder ${folder}/`}
+          onRemove={() => context.removeFolder(folder)}
         />
       ))}
     </div>

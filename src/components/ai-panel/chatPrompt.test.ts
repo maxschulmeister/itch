@@ -22,6 +22,14 @@ describe("continuesSession", () => {
 });
 
 describe("buildChatPrompt", () => {
+  it("lists mentioned folders as escaped paths", () => {
+    const prompt = buildChatPrompt({ history: [], message: "Sum up", notes: [], folders: ["work", 'a"<b>'] });
+    expect(prompt).toBe(
+      "Folders the user points to. Read their notes with your tools when you need them; without file tools, say that you cannot read folders.\n" +
+        '<folder path="work/" />\n<folder path="a&quot;&lt;b&gt;/" />\n\nSum up',
+    );
+  });
+
   it("sends only the message without context or history", () => {
     expect(buildChatPrompt({ history: [], message: "Hi", notes: [] })).toBe("Hi");
   });

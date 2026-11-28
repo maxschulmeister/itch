@@ -20,6 +20,10 @@ export interface ChatContextState {
   mentions: PanelNote[];
   addMention: (note: PanelNote) => void;
   removeMention: (id: string) => void;
+  /** Mentioned folders, relative to the notes folder. Only their paths are sent. */
+  folders: string[];
+  addFolder: (folder: string) => void;
+  removeFolder: (folder: string) => void;
   /** True while the editor has a selection. */
   hasSelection: boolean;
   dismissSelection: () => void;
@@ -34,7 +38,7 @@ const notePath = (id: string) => `${id}.md`;
 
 /**
  * The context badges of the chat panel: the open note, the editor
- * selection and the notes that the user mentions with `[[`. Returns the
+ * selection and the notes and folders that the user mentions with `[[`. Returns the
  * state and the selection label (null when there is none, or the user
  * removed it). The label changes often, so it is not part of the state.
  */
@@ -44,6 +48,7 @@ export function useChatContext(
 ): [ChatContextState, string | null] {
   const [includeActiveNote, setIncludeActiveNote] = useState(true);
   const [mentions, setMentions] = useState<PanelNote[]>([]);
+  const [folders, setFolders] = useState<string[]>([]);
   const [selection, setSelection] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
   const selectionLabel = dismissed ? null : selection;
@@ -74,11 +79,17 @@ export function useChatContext(
   const removeMention = useCallback((id: string) => {
     setMentions((list) => list.filter((note) => note.id !== id));
   }, []);
+  const addFolder = useCallback((folder: string) => {
+    setFolders((list) => (list.includes(folder) ? list : [...list, folder]));
+  }, []);
+  const removeFolder = useCallback((folder: string) => {
+    setFolders((list) => list.filter((f) => f !== folder));
+  }, []);
   const dismissSelection = useCallback(() => setDismissed(true), []);
 
   // `read` runs outside React, so it reads the newest state from a ref.
-  const stateRef = useRef({ editor, activeNote, includeActiveNote, mentions, selectionLabel });
-  stateRef.current = { editor, activeNote, includeActiveNote, mentions, selectionLabel };
+  const stateRef = useRef({ editor, activeNote, includeActiveNote, mentions, folders, selectionLabel });
+  stateRef.current = { editor, activeNote, includeActiveNote, mentions, folders, selectionLabel };
 
   const read = useCallback(async (): Promise<ChatContext> => {
     const state = stateRef.current;
@@ -120,6 +131,7 @@ export function useChatContext(
         : null;
     return {
       notes,
+      folders: state.folders,
       ...(selection
         ? { selection: { title: state.activeNote?.title ?? "", text: selection } }
         : {}),
@@ -135,11 +147,26 @@ export function useChatContext(
       mentions,
       addMention,
       removeMention,
+      folders,
+      addFolder,
+      removeFolder,
       hasSelection,
       dismissSelection,
       read,
     }),
-    [activeNote, includeActiveNote, mentions, addMention, removeMention, hasSelection, dismissSelection, read],
+    [
+      activeNote,
+      includeActiveNote,
+      mentions,
+      addMention,
+      removeMention,
+      folders,
+      addFolder,
+      removeFolder,
+      hasSelection,
+      dismissSelection,
+      read,
+    ],
   );
   return [state, selectionLabel];
 }

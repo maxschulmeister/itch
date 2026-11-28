@@ -60,11 +60,13 @@ export interface ChatPromptInput {
   history: ChatTurn[];
   message: string;
   notes: ChatNote[];
+  /** Folders that the user mentions, relative to the notes folder. */
+  folders?: string[];
   selection?: { title: string; text: string };
 }
 
 function attribute(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function shorten(text: string): string {
@@ -78,6 +80,7 @@ export function buildChatPrompt({
   history,
   message,
   notes,
+  folders = [],
   selection,
 }: ChatPromptInput): string {
   const parts: string[] = [];
@@ -92,6 +95,14 @@ export function buildChatPrompt({
   for (const note of notes) {
     parts.push(
       `<note title="${attribute(note.title)}" path="${attribute(note.path)}">\n${shorten(note.content)}\n</note>`,
+    );
+  }
+  // Only the paths: the agent reads the notes with its tools.
+  if (folders.length > 0) {
+    const lines = folders.map((folder) => `<folder path="${attribute(folder)}/" />`);
+    parts.push(
+      "Folders the user points to. Read their notes with your tools when you need them; " +
+        `without file tools, say that you cannot read folders.\n${lines.join("\n")}`,
     );
   }
   if (selection) {

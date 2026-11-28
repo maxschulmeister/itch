@@ -12,7 +12,7 @@ import {
   buildChatPrompt,
   continuesSession,
   messageText,
-  type ChatNote,
+  type ChatPromptInput,
   type ChatSession,
 } from "./chatPrompt";
 
@@ -24,10 +24,7 @@ export interface ChatRunSettings {
 }
 
 /** The context of a turn, read when the turn starts. */
-export interface ChatContext {
-  notes: ChatNote[];
-  selection?: { title: string; text: string };
-}
+export type ChatContext = Pick<ChatPromptInput, "notes" | "folders" | "selection">;
 
 export interface ChatAdapter extends ChatModelAdapter {
   /** Stops the tool of a chat. Its open run ends as stopped. */

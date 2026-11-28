@@ -136,6 +136,53 @@ test("a removed note badge and a [[ mention change the context", async ({ page, 
   expect(instruction).toContain('<note title="ideas" path="ideas.md">\n# Ideas\n\nMore tests.\n</note>');
 });
 
+test("a [[ mention can name a folder: the prompt gets its path, not its notes", async ({ page, native }) => {
+  native.notesFolder = "/tmp/notes";
+  native.notes = {
+    plan: "# Plan\n\nShip the panel.",
+    "work/q4": "# Q4\n\nSecret numbers.",
+    ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`f${i}/note`, "x"])),
+  };
+  await native.open(page, "/", "main");
+  await page.getByText("Ship the panel.").click();
+  const panel = await openPanel(page);
+  const input = panel.getByRole("combobox", { name: "Message" });
+  native.aiReplies.push(answer("Ok."), answer("Again."), answer("Done."));
+
+  // `[[` alone lists notes only; folders take at most half of the list.
+  await input.fill("[[");
+  await expect(panel.getByRole("option", { name: "plan" })).toBeVisible();
+  await expect(panel.getByRole("option", { name: /\(folder\)/ })).toHaveCount(0);
+  await input.fill("[[f");
+  await expect(panel.getByRole("option", { name: /\(folder\)/ })).toHaveCount(4);
+  await expect(panel.getByRole("listbox", { name: "Notes and folders" }).getByRole("option")).toHaveCount(8);
+
+  // Folders come first: the keyboard picks `work/`.
+  await input.fill("Sum up [[work/");
+  await expect(panel.getByRole("option").first()).toHaveAccessibleName("work/ (folder)");
+  await page.keyboard.press("Enter");
+  await expect(input).toHaveValue("Sum up ");
+  const remove = panel.getByRole("button", { name: "Remove folder work/", exact: true });
+  await expect(remove).toBeVisible();
+  await page.keyboard.press("Enter");
+
+  await expect(panel.getByText("Ok.")).toBeVisible();
+  const { instruction } = native.aiPrompts[0].request;
+  expect(instruction).toContain('<folder path="work/" />');
+  expect(instruction).not.toContain("Secret numbers.");
+
+  // The folder stays for the next turn, until the user removes it.
+  await input.fill("More");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Again.")).toBeVisible();
+  expect(native.aiPrompts[1].request.instruction).toContain('<folder path="work/" />');
+  await remove.click();
+  await input.fill("Last");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Done.")).toBeVisible();
+  expect(native.aiPrompts[2].request.instruction).not.toContain("<folder");
+});
+
 test("Replace puts the answer in place of the selection", async ({ page, native }) => {
   await openLibrary(page, native);
   const panel = await openPanel(page);
