@@ -73,9 +73,15 @@ export const FileAiPanel = memo(function FileAiPanel({
   file,
   hidden,
   onClose,
+  registerChatBusy,
 }: {
   /** The path of the file, also of an untitled file. Its chats go by it. */
   filePath: string;
+  /**
+   * Gives the window a check whether an answer runs. Returns the undo.
+   * Saving an untitled file moves its chats: it waits for the answer.
+   */
+  registerChatBusy: (isBusy: () => boolean) => () => void;
   editor: TiptapEditor | null;
   /** The file as the chat sees it, once the editor shows it. */
   file: PanelNote | null;
@@ -86,11 +92,12 @@ export const FileAiPanel = memo(function FileAiPanel({
   const pathRef = useRef(filePath);
   pathRef.current = filePath;
   const [store] = useState(() => chatStore(() => pathRef.current));
-  const { chatModel, context, selectionLabel, runtime } = useChatSetup(editor, file, {
+  const { chatModel, context, selectionLabel, adapter, runtime } = useChatSetup(editor, file, {
     storeKey: "file-window",
     store,
     tools: false,
   });
+  useEffect(() => registerChatBusy(adapter.isRunning), [registerChatBusy, adapter]);
   const value = useMemo(
     () => ({ scope: "file" as const, editor, chatModel, context, restore: null }),
     [editor, chatModel, context],
@@ -177,7 +184,7 @@ function useChatSetup(
   );
   const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
   const runtime = useRemoteThreadListRuntime({ runtimeHook, adapter: listAdapter });
-  return { chatModel, context, selectionLabel, runtime };
+  return { chatModel, context, selectionLabel, adapter, runtime };
 }
 
 function FolderChatPanel({

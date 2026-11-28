@@ -140,6 +140,18 @@ describe("chat model adapter", () => {
     expect(ai.prompts[1].sessionId).not.toBe(ai.prompts[0].sessionId);
   });
 
+  it("knows when an answer runs, in any chat", async () => {
+    const senders = holdRuns();
+    const chat = adapter();
+    expect(chat.isRunning()).toBe(false);
+    const out = chat.run(options([message("u1", "user", "Hi")], "a1", undefined, "other")) as AsyncGenerator<ChatModelRunResult>;
+    await out.next();
+    expect(chat.isRunning()).toBe(true);
+    senders[0]({ type: "done", text: "Par", aborted: false });
+    await drain(out);
+    expect(chat.isRunning()).toBe(false);
+  });
+
   it("stops the tool when the run is cancelled, and replays the branch next time", async () => {
     const senders = holdRuns();
     const controller = new AbortController();

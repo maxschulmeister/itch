@@ -31,6 +31,8 @@ export interface ChatAdapter extends ChatModelAdapter {
   close(threadId: string): void;
   /** Stops the tools of all chats. */
   closeAll(): void;
+  /** True while an answer runs, in any chat. */
+  isRunning(): boolean;
 }
 
 type Part =
@@ -120,6 +122,7 @@ export function createChatAdapter({
     closeAll() {
       for (const threadId of [...sessions.keys()]) close(threadId);
     },
+    isRunning: () => [...sessions.values()].some((session) => session.endRun),
 
     async *run({
       messages,

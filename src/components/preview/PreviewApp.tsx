@@ -134,9 +134,23 @@ export function PreviewApp({
     }
   }, [filePath]);
 
+  // True while an AI chat answer runs in this window.
+  const chatBusyRef = useRef<() => boolean>(() => false);
+  const registerChatBusy = useCallback((isBusy: () => boolean) => {
+    chatBusyRef.current = isBusy;
+    return () => {
+      if (chatBusyRef.current === isBusy) chatBusyRef.current = () => false;
+    };
+  }, []);
+
   // Ask where to save an untitled file and move it there. Returns false when
-  // the user cancels.
+  // the user cancels, or while an AI answer runs: the save moves the chats
+  // of the file, and the answer still writes them.
   const saveUntitled = useCallback(async () => {
+    if (chatBusyRef.current()) {
+      toast.error("Wait until the AI answer ends, or stop it, then save.");
+      return false;
+    }
     await flushRef.current();
     const result = await filesService.saveUntitledFileWithDialog(
       filePathRef.current,
@@ -365,6 +379,7 @@ export function PreviewApp({
       {aiPanelMounted && (
         <FileAiPanel
           filePath={filePath}
+          registerChatBusy={registerChatBusy}
           editor={chatFile ? editor : null}
           file={chatFile}
           hidden={!aiPanelOpen || focusMode}

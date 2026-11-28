@@ -459,3 +459,26 @@ test("a selected item without text, such as a rule, is a selection too", async (
   await expect(panel.getByText("A rule.")).toBeVisible();
   expect(native.aiPrompts[1].request.instruction).toContain('<selection note="Note">\n---\n</selection>');
 });
+
+test("an untitled file waits with Save until the AI answer ends", async ({ page, native }) => {
+  native.pathToSave = "/tmp/Ideas.md";
+  await native.openUntitledWindow(page);
+  await page.locator(".ProseMirror").click();
+  await page.keyboard.type("# Ideas");
+  await page.getByRole("button", { name: /^Ask AI/ }).click();
+  const panel = page.getByRole("complementary", { name: "AI chat" });
+  native.aiReplies.push([{ type: "delta", text: "Partial" }]);
+  await panel.getByRole("textbox", { name: "Message" }).fill("Long task");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Partial")).toBeVisible();
+
+  // The save would move the chats while the answer still writes them.
+  await page.keyboard.press("ControlOrMeta+S");
+  await expect(page.getByText("Wait until the AI answer ends, or stop it, then save.")).toBeVisible();
+  expect(native.count("save_untitled_file")).toBe(0);
+
+  await panel.getByRole("button", { name: "Stop" }).click();
+  await expect(panel.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+S");
+  await expect.poll(() => native.count("save_untitled_file")).toBe(1);
+});
