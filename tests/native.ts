@@ -53,8 +53,10 @@ export class Native {
    * when the backend shows the window: the first frame that the user sees.
    */
   shows: { background: number[]; pixel: Buffer }[] = [];
-  /** The chats of the AI panel, by id, like the backend chat storage. */
-  /** `file`: the file of a file window chat, else null (the notes folder). */
+  /**
+   * The chats of the AI panel, by id, like the backend chat storage. `file`:
+   * the file of a file window chat, else null (the notes folder).
+   */
   chats = new Map<string, { chat: Args; messages: Args[]; file: string | null }>();
   /** The `ai_prompt` calls. */
   aiPrompts: Args[] = [];

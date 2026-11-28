@@ -13,7 +13,7 @@ import {
 import { cn } from "../../lib/utils";
 import { useNotesActions } from "../../context/NotesContext";
 import { createCheckpoint } from "../../services/checkpoints";
-import { chatStore } from "../../services/aiChats";
+import { chatStore, type ChatStore } from "../../services/aiChats";
 import { ArrowLeftIcon, ListIcon, PlusIcon, TrashIcon, XIcon } from "../icons";
 import { createChatAdapter } from "./chatModelAdapter";
 import { createChatListAdapter } from "./chatThreadList";
@@ -85,15 +85,12 @@ export const FileAiPanel = memo(function FileAiPanel({
   // The store reads the newest path: saving an untitled file changes it.
   const pathRef = useRef(filePath);
   pathRef.current = filePath;
-  const { chatModel, context, selectionLabel, adapter } = useChatSetup(editor, file, {
+  const [store] = useState(() => chatStore(() => pathRef.current));
+  const { chatModel, context, selectionLabel, runtime } = useChatSetup(editor, file, {
+    storeKey: "file-window",
+    store,
     tools: false,
   });
-  const listAdapter = useMemo(
-    () => createChatListAdapter("file-window", chatStore(() => pathRef.current), adapter.close),
-    [adapter],
-  );
-  const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
-  const runtime = useRemoteThreadListRuntime({ runtimeHook, adapter: listAdapter });
   const value = useMemo(
     () => ({ scope: "file" as const, editor, chatModel, context, restore: null }),
     [editor, chatModel, context],
@@ -129,11 +126,22 @@ function PanelFrame({ hidden, children }: { hidden: boolean; children: React.Rea
   );
 }
 
-/** The model choice, the context badges and the chat adapter of a panel. */
+/** The chats of the notes folder. */
+const FOLDER_CHATS = chatStore();
+
+/**
+ * The model choice, the context badges and the chat runtime of a panel,
+ * with the chats in `store` (stable).
+ */
 function useChatSetup(
   editor: TiptapEditor | null,
   activeNote: PanelNote | null,
-  options: { beforeTurn?: () => Promise<string | null>; tools?: boolean },
+  options: {
+    storeKey: string;
+    store: ChatStore;
+    beforeTurn?: () => Promise<string | null>;
+    tools?: boolean;
+  },
 ) {
   const chatModel = useChatModel();
   const [context, selectionLabel] = useChatContext(editor, activeNote);
@@ -150,7 +158,7 @@ function useChatSetup(
     if (chatModel.ready) settingsLoaded.resolve();
   }, [chatModel.ready, settingsLoaded]);
   const { read } = context;
-  const { beforeTurn, tools } = options;
+  const { storeKey, store, beforeTurn, tools } = options;
   const adapter = useMemo(
     () =>
       createChatAdapter({
@@ -162,7 +170,14 @@ function useChatSetup(
     [read, settingsLoaded, beforeTurn, tools],
   );
   useEffect(() => () => adapter.closeAll(), [adapter]);
-  return { chatModel, context, selectionLabel, adapter };
+
+  const listAdapter = useMemo(
+    () => createChatListAdapter(storeKey, store, adapter.close),
+    [storeKey, store, adapter],
+  );
+  const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
+  const runtime = useRemoteThreadListRuntime({ runtimeHook, adapter: listAdapter });
+  return { chatModel, context, selectionLabel, runtime };
 }
 
 function FolderChatPanel({
@@ -185,16 +200,11 @@ function FolderChatPanel({
       return null;
     });
   }, [savePendingEdits]);
-  const { chatModel, context, selectionLabel, adapter } = useChatSetup(editor, activeNote, {
+  const { chatModel, context, selectionLabel, runtime } = useChatSetup(editor, activeNote, {
+    storeKey: folder,
+    store: FOLDER_CHATS,
     beforeTurn,
   });
-
-  const listAdapter = useMemo(
-    () => createChatListAdapter(folder, chatStore(), adapter.close),
-    [folder, adapter],
-  );
-  const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
-  const runtime = useRemoteThreadListRuntime({ runtimeHook, adapter: listAdapter });
 
   const isRunning = useCallback(() => runtime.thread.getState().isRunning, [runtime]);
   const { restore, dialog: restoreDialog } = useFileRestore(activeNote?.id ?? null, isRunning);

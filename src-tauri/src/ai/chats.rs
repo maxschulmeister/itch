@@ -162,16 +162,18 @@ pub fn set_custom(dir: &Path, id: &str, custom: Option<Map<String, Value>>) -> R
     change_chat(dir, id, |chat| chat.custom = custom)
 }
 
-/// Deletes chat `id`. A missing chat is not an error.
-pub fn delete(dir: &Path, id: &str) -> Result<(), String> {
-    let path = chat_dir(dir, id)?;
+/// Deletes `path` with all its content. A missing folder is not an error.
+fn remove_dir(path: &Path, error: &str) -> Result<(), String> {
     let _lock = write_lock();
     match std::fs::remove_dir_all(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("Could not delete the chat: {e}"))
-        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{error}: {e}")),
         _ => Ok(()),
     }
+}
+
+/// Deletes chat `id`. A missing chat is not an error.
+pub fn delete(dir: &Path, id: &str) -> Result<(), String> {
+    remove_dir(&chat_dir(dir, id)?, "Could not delete the chat")
 }
 
 pub fn messages(dir: &Path, id: &str) -> Result<Vec<MessageItem>, String> {
@@ -231,13 +233,7 @@ pub(crate) fn move_chats(from: &Path, to: &Path) -> Result<(), String> {
 /// Deletes all chats in `dir`, for example of an untitled file that the
 /// user does not save.
 pub(crate) fn delete_chats(dir: &Path) -> Result<(), String> {
-    let _lock = write_lock();
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("Could not delete the chats: {e}"))
-        }
-        _ => Ok(()),
-    }
+    remove_dir(dir, "Could not delete the chats")
 }
 
 /// Runs `f` on the chats folder of `file`, else of the open notes folder,
@@ -250,8 +246,9 @@ async fn with_chats<T: Send + 'static>(
     let Some(file) = file else {
         return super::with_folder_data(&app_state, "chats", move |dir, _| f(dir)).await;
     };
-    let dir = file_chats_dir(&app_state.app_data_dir, &file);
-    tauri::async_runtime::spawn_blocking(move || f(&dir))
+    let app_data = app_state.app_data_dir.clone();
+    // The key canonicalizes the path: file system work, as `f`.
+    tauri::async_runtime::spawn_blocking(move || f(&file_chats_dir(&app_data, &file)))
         .await
         .map_err(|e| format!("The AI chat storage failed: {e}"))?
 }
