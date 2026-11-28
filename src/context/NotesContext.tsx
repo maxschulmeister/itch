@@ -49,6 +49,13 @@ interface NotesActionsContextValue {
    * auto-save delay. Returns a function that removes it.
    */
   registerSaveFlush: (flush: () => Promise<void>) => () => void;
+  /** Saves the edits that wait for the auto-save delay. */
+  savePendingEdits: () => Promise<void>;
+  /**
+   * The app writes these notes itself now (for example a restore): their
+   * next file-change events are not external changes.
+   */
+  ignoreFileChanges: (ids: string[]) => void;
   search: (query: string) => Promise<void>;
   clearSearch: () => void;
   pinNote: (id: string) => Promise<void>;
@@ -561,6 +568,20 @@ export function NotesProvider({
     };
   }, []);
 
+  const savePendingEdits = useCallback(async () => {
+    await saveFlushRef.current?.();
+  }, []);
+
+  // Note id -> time until which its file-change events come from the app.
+  const ignoredUntilRef = useRef(new Map<string, number>());
+  const ignoreFileChanges = useCallback((ids: string[]) => {
+    // Longer than the file watcher debounce of 500ms, like a save.
+    const until = Date.now() + 1500;
+    for (const id of ids) {
+      ignoredUntilRef.current.set(id, Math.max(until, ignoredUntilRef.current.get(id) ?? 0));
+    }
+  }, []);
+
   // Saves the pending edits of the old library, without the note list
   // refresh that a save schedules: the refresh would read the new library.
   const flushSaves = useCallback(async () => {
@@ -760,9 +781,12 @@ export function NotesProvider({
 
       const changedIds = event.payload.changed_ids || [];
 
-      // Filter out notes we recently saved ourselves
+      // Filter out notes we recently saved or restored ourselves
+      const now = Date.now();
       const externalChanges = changedIds.filter(
-        (id) => !recentlySavedRef.current.has(id)
+        (id) =>
+          !recentlySavedRef.current.has(id) &&
+          (ignoredUntilRef.current.get(id) ?? 0) < now
       );
 
       // Only refresh if there are external changes
@@ -857,6 +881,8 @@ export function NotesProvider({
       setNotesFolder,
       closeNotesFolder,
       registerSaveFlush,
+      savePendingEdits,
+      ignoreFileChanges,
       search,
       clearSearch,
       pinNote,
@@ -881,6 +907,8 @@ export function NotesProvider({
       setNotesFolder,
       closeNotesFolder,
       registerSaveFlush,
+      savePendingEdits,
+      ignoreFileChanges,
       search,
       clearSearch,
       pinNote,
@@ -901,6 +929,11 @@ export function NotesProvider({
       </NotesDataContext.Provider>
     </NotesActionsContext.Provider>
   );
+}
+
+/** The notes data, or null outside a `NotesProvider`, as in a file window. */
+export function useOptionalNotesData() {
+  return useContext(NotesDataContext);
 }
 
 // Hook to get notes data (subscribes to data changes)

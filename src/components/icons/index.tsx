@@ -1032,6 +1032,24 @@ export function EyeIcon({ className = "w-4.5 h-4.5" }: IconProps) {
   );
 }
 
+export function ArrowBackUpIcon({ className = "w-4.5 h-4.5" }: IconProps) {
+  return (
+    <svg
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M9 14l-4 -4l4 -4" />
+      <path d="M5 10h11a4 4 0 1 1 0 8h-1" />
+    </svg>
+  );
+}
+
 export function RefreshCwIcon({ className = "w-4.5 h-4.5" }: IconProps) {
   return (
     <svg

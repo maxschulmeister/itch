@@ -1,6 +1,6 @@
 //! Helpers for the backend tests: requests, event sinks and fake tools.
 
-use super::{AiEvent, PromptRequest, Sink};
+use super::{AiEvent, PromptRequest, SessionKind, Sink};
 use std::sync::mpsc::Receiver;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -14,6 +14,8 @@ pub fn request(selection: Option<&str>) -> PromptRequest {
         thinking: None,
         model: None,
         read_only: false,
+        kind: SessionKind::Inline,
+        tools: None,
     }
 }
 
@@ -26,8 +28,8 @@ pub fn channel_sink() -> (Sink, Receiver<AiEvent>) {
     (sink, rx)
 }
 
-/// Collects events until the run ends. Returns the streamed text and the
-/// last event.
+/// Collects events until the run ends. Returns the streamed text (without
+/// reasoning) and the last event.
 pub fn collect_run(rx: &Receiver<AiEvent>) -> (String, AiEvent) {
     let mut streamed = String::new();
     loop {
@@ -36,12 +38,27 @@ pub fn collect_run(rx: &Receiver<AiEvent>) -> (String, AiEvent) {
             .expect("run did not end");
         match event {
             AiEvent::Delta { text } => streamed.push_str(&text),
+            AiEvent::Reasoning { .. } => {}
             end => return (streamed, end),
         }
     }
 }
 
-/// A temporary file that is removed on drop, for fake tool scripts and logs.
+/// Collects all events of a run, until and with its last event.
+pub fn collect_events(rx: &Receiver<AiEvent>, timeout: Duration) -> Vec<AiEvent> {
+    let mut events = Vec::new();
+    loop {
+        let event = rx.recv_timeout(timeout).expect("run did not end");
+        let end = event.ends_run();
+        events.push(event);
+        if end {
+            return events;
+        }
+    }
+}
+
+/// A temporary file or folder that is removed on drop, for fake tool
+/// scripts, logs and storage tests.
 pub struct TempFile {
     pub path: std::path::PathBuf,
 }
@@ -63,7 +80,11 @@ impl TempFile {
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.path.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

@@ -651,7 +651,7 @@ const DEFAULT_IGNORED_DIRS: &[&str] = &[
 ];
 
 /// Get the effective ignored directories from settings (or defaults if not customized).
-fn get_effective_ignored_dirs(settings: &Settings) -> Vec<String> {
+pub(crate) fn get_effective_ignored_dirs(settings: &Settings) -> Vec<String> {
     settings.ignored_patterns.clone().unwrap_or_else(|| {
         DEFAULT_IGNORED_DIRS.iter().map(|s| s.to_string()).collect()
     })
@@ -3317,12 +3317,24 @@ fn file_in_dir(dir: &Path, path: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// The folder of the AI chats about `file`.
+fn file_chats(app: &AppHandle, file: &Path) -> PathBuf {
+    let app_data = &app.state::<AppState>().app_data_dir;
+    ai::chats::file_chats_dir(app_data, &file.to_string_lossy())
+}
+
 /// Create an untitled file and open it in a file window.
 fn open_untitled_file(app: &AppHandle) -> Result<(), String> {
     let path = create_untitled_in(&untitled_dir(app)?)?;
     let path = path
         .canonicalize()
         .map_err(|e| format!("Cannot resolve file path: {}", e))?;
+    // A new file has no chats, also when an old untitled file had its name.
+    // Without that, no new file: it would show the old chats.
+    if let Err(e) = ai::chats::delete_chats(&file_chats(app, &path)) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     let number = UNTITLED_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
     let label = format!("{}{}", UNTITLED_LABEL_PREFIX, number);
     build_file_window(app, &label, &path.to_string_lossy(), true)?;
@@ -3346,6 +3358,7 @@ async fn save_untitled_file(
     path: String,
 ) -> Result<FileContent, String> {
     let source = file_in_dir(&untitled_dir(&app)?, &source)?;
+    let source_chats = file_chats(&app, &source);
     let content = fs::read_to_string(&source)
         .await
         .map_err(|e| format!("Cannot read file: {}", e))?;
@@ -3356,6 +3369,10 @@ async fn save_untitled_file(
     // The user can select the untitled file itself in the save dialog
     if target != source {
         let _ = fs::remove_file(&source).await;
+        // The chats of the file go with it.
+        if let Err(e) = ai::chats::move_chats(&source_chats, &file_chats(&app, &target)) {
+            eprintln!("{e}");
+        }
     }
 
     if let Some(folder) = target.parent() {
@@ -3372,9 +3389,15 @@ async fn save_untitled_file(
 #[tauri::command]
 async fn discard_untitled_file(app: AppHandle, path: String) -> Result<(), String> {
     let file = file_in_dir(&untitled_dir(&app)?, &path)?;
+    let chats = file_chats(&app, &file);
     fs::remove_file(file)
         .await
-        .map_err(|e| format!("Cannot delete file: {}", e))
+        .map_err(|e| format!("Cannot delete file: {}", e))?;
+    // Its chats go too. A failure only leaves them until a new file takes the name.
+    if let Err(e) = ai::chats::delete_chats(&chats) {
+        eprintln!("{e}");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3757,6 +3780,19 @@ pub fn run() {
             ai::ai_prompt,
             ai::ai_abort,
             ai::ai_close,
+            ai::chats::ai_chat_list,
+            ai::chats::ai_chat_create,
+            ai::chats::ai_chat_get,
+            ai::chats::ai_chat_rename,
+            ai::chats::ai_chat_set_archived,
+            ai::chats::ai_chat_set_custom,
+            ai::chats::ai_chat_delete,
+            ai::chats::ai_chat_messages,
+            ai::chats::ai_chat_append,
+            ai::checkpoints::ai_checkpoint_create,
+            ai::checkpoints::ai_checkpoint_restore,
+            ai::checkpoints::ai_checkpoint_changes,
+            ai::checkpoints::ai_checkpoint_diff,
             read_file_direct,
             save_file_direct,
             import_file_to_folder,

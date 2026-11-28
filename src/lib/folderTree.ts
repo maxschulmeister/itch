@@ -131,3 +131,16 @@ export function countNotesInFolder(folder: FolderNode): number {
   }
   return count;
 }
+
+/** The folders of the notes `ids`, also the folders above them, sorted. */
+export function noteFolders(ids: string[]): string[] {
+  const folders = new Set<string>();
+  for (const id of ids) {
+    let path = "";
+    for (const part of id.split("/").slice(0, -1)) {
+      path = path ? `${path}/${part}` : part;
+      folders.add(path);
+    }
+  }
+  return [...folders].sort((a, b) => a.localeCompare(b));
+}

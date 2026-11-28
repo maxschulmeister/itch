@@ -21,12 +21,12 @@ import {
   abortAi,
   closeAiSession,
   fitThinkingLevel,
-  listAiProviders,
+  loadAiSetup,
+  NO_AI_TOOL,
   promptAi,
   providerName,
   resolveProvider,
   thinkingLabel,
-  type AiPromptRequest,
   type AiProvider,
 } from "../../services/inlineAi";
 import {
@@ -37,8 +37,6 @@ import {
   modelThinkingLevels,
   useAiModels,
 } from "../ai/AiModelOptions";
-import { getSettings } from "../../services/notes";
-import type { Settings } from "../../types/note";
 import { cn } from "../../lib/utils";
 import type { AiRun } from "./AiAssist";
 import { CURSOR_SKILLS, type AiSkill } from "./aiSkills";
@@ -53,10 +51,14 @@ import {
 
 export type AiMenuMode = "selection" | "cursor";
 export type AiApplyAction = "replace" | "below" | "insert";
-export type AiContext = Pick<AiPromptRequest, "before" | "after" | "selection">;
+/** The document context of an inline AI prompt. */
+export interface AiContext {
+  before: string;
+  after: string;
+  selection: string | null;
+}
 
-const NO_TOOL =
-  "No AI tool found. Install pi, Claude Code, Codex, OpenCode or Ollama, then open the AI menu again.";
+const NO_TOOL = `${NO_AI_TOOL} Then open the AI menu again.`;
 
 /** The AI tool of the menu. */
 interface AiSetup {
@@ -195,16 +197,7 @@ export const AiMenu = memo(function AiMenu({
 
   useEffect(() => {
     let current = true;
-    Promise.all([
-      getSettings().catch((err) => {
-        console.error("Failed to load the AI settings:", err);
-        return {} as Settings;
-      }),
-      listAiProviders().catch((err) => {
-        console.error("Failed to find the AI tools:", err);
-        return [];
-      }),
-    ]).then(([settings, installed]) => {
+    loadAiSetup().then(([settings, installed]) => {
       if (!current) return;
       const provider = resolveProvider(settings.aiProvider, installed);
       // Start with the default model and thinking level of Itch, without a

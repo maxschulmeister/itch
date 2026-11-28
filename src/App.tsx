@@ -9,6 +9,8 @@ import { Sidebar } from "./components/layout/Sidebar";
 import { SidebarResizeHandle } from "./components/layout/SidebarResizeHandle";
 import { SIDEBAR_DEFAULT_PX } from "./lib/sidebar";
 import { Editor } from "./components/editor/Editor";
+import { AiPanel } from "./components/ai-panel/AiPanel";
+import { useAiPanelToggle } from "./components/ai-panel/useAiPanelToggle";
 import type { Editor as TiptapEditor } from "@tiptap/react";
 import { StartScreen } from "./components/layout/StartScreen";
 import { CommandPalette } from "./components/command-palette/CommandPalette";
@@ -67,6 +69,24 @@ function AppContent() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const editorRef = useRef<TiptapEditor | null>(null);
+  const [editor, setEditor] = useState<TiptapEditor | null>(null);
+  const {
+    open: aiPanelOpen,
+    mounted: aiPanelMounted,
+    toggle: toggleAiPanel,
+  } = useAiPanelToggle({ remember: true, focusMode, editor });
+  // The note that the AI chat sees: the open note, not a connection document.
+  const activeNoteId = activeConnectionDocument ? undefined : currentNote?.id;
+  const activeNoteTitle = currentNote?.title ?? "";
+  const activeNote = useMemo(
+    () => (activeNoteId ? { id: activeNoteId, title: activeNoteTitle } : null),
+    [activeNoteId, activeNoteTitle],
+  );
+
+  const handleEditorReady = useCallback((instance: TiptapEditor | null) => {
+    editorRef.current = instance;
+    setEditor(instance);
+  }, []);
 
   const toggleSidebar = useCallback(() => {
     setSidebarVisible((prev) => !prev);
@@ -137,9 +157,21 @@ function AppContent() {
         return;
       }
 
+      // Cmd+Shift+J - Toggle the AI chat
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "j"
+      ) {
+        e.preventDefault();
+        toggleAiPanel();
+        return;
+      }
+
       // Trap Tab/Shift+Tab in notes view only - prevent focus navigation
-      // TipTap handles indentation internally before event bubbles up
-      if (e.key === "Tab") {
+      // TipTap handles indentation internally before event bubbles up.
+      // The AI chat keeps normal Tab navigation.
+      if (e.key === "Tab" && !target.closest("[data-ai-panel]")) {
         e.preventDefault();
         return;
       }
@@ -198,6 +230,16 @@ function AppContent() {
         return;
       }
 
+      // Cmd+R - Reload current note (pull external changes)
+      if ((e.metaKey || e.ctrlKey) && e.key === "r") {
+        e.preventDefault();
+        reloadCurrentNote();
+        return;
+      }
+
+      // The AI chat handles its other keys itself.
+      if (target.closest("[data-ai-panel]")) return;
+
       // Delete current note (note list focused, or editor on empty note)
       if (
         selectedNoteId &&
@@ -223,13 +265,6 @@ function AppContent() {
       ) {
         e.preventDefault();
         duplicateNote(selectedNoteId);
-        return;
-      }
-
-      // Cmd+R - Reload current note (pull external changes)
-      if ((e.metaKey || e.ctrlKey) && e.key === "r") {
-        e.preventDefault();
-        reloadCurrentNote();
         return;
       }
 
@@ -292,7 +327,8 @@ function AppContent() {
       const isInput =
         target.tagName === "INPUT" || target.tagName === "TEXTAREA";
       const isInNoteList = target.closest("[data-note-list]");
-      if (!isInEditor && !isInput && !isInNoteList) {
+      const isInChatAnswer = target.closest(".ai-chat-markdown");
+      if (!isInEditor && !isInput && !isInNoteList && !isInChatAnswer) {
         e.preventDefault();
       }
     };
@@ -313,6 +349,7 @@ function AppContent() {
     selectNote,
     toggleSidebar,
     toggleFocusMode,
+    toggleAiPanel,
     focusMode,
   ]);
 
@@ -354,10 +391,18 @@ function AppContent() {
           onToggleSidebar={toggleSidebar}
           sidebarVisible={sidebarVisible}
           focusMode={focusMode}
-          onEditorReady={(editor) => {
-            editorRef.current = editor;
-          }}
+          onEditorReady={handleEditorReady}
+          onAskAi={toggleAiPanel}
         />
+        {aiPanelMounted && (
+          <AiPanel
+            editor={activeNote ? editor : null}
+            activeNote={activeNote}
+            notesFolder={notesFolder}
+            hidden={!aiPanelOpen || focusMode}
+            onClose={toggleAiPanel}
+          />
+        )}
       </div>
 
       {/* Backdrop for the command palette */}
@@ -381,6 +426,7 @@ function AppContent() {
         focusMode={focusMode}
         onToggleFocusMode={toggleFocusMode}
         editorRef={editorRef}
+        onToggleAiPanel={toggleAiPanel}
       />
     </>
   );

@@ -53,6 +53,33 @@ export class Native {
    * when the backend shows the window: the first frame that the user sees.
    */
   shows: { background: number[]; pixel: Buffer }[] = [];
+  /**
+   * The chats of the AI panel, by id, like the backend chat storage. `file`:
+   * the file of a file window chat, else null (the notes folder).
+   */
+  chats = new Map<string, { chat: Args; messages: Args[]; file: string | null }>();
+  /** The `ai_prompt` calls. */
+  aiPrompts: Args[] = [];
+  /** The session ids of the `ai_close` calls. */
+  aiCloses: string[] = [];
+  /**
+   * The events of the next answers: each `ai_prompt` sends the first list.
+   * A list without a `done` event keeps the run open until `ai_abort`.
+   */
+  aiReplies: Args[][] = [];
+  /** The open `ai_prompt` channel of each session, and its next message index. */
+  private aiChannels = new Map<string, { id: number; next: number }>();
+  private chatIds = 0;
+  /** The ids of the next `ai_checkpoint_create` calls. Empty: no git. */
+  checkpoints: string[] = [];
+  /** When set, `ai_checkpoint_create` fails with this error. */
+  checkpointError: string | null = null;
+  /** The ids of the `ai_checkpoint_restore` calls. */
+  restores: string[] = [];
+  /** The reply of `ai_checkpoint_changes`. */
+  changedFiles: Args[] = [];
+  /** The reply of `ai_checkpoint_diff`. */
+  diffText = "";
   private settingsLoaded: Promise<void> = Promise.resolve();
 
   /** Holds `get_settings` replies until the returned function is called. */
@@ -120,6 +147,23 @@ export class Native {
     });
     this.shows.push({ background: args.background, pixel });
     return null;
+  }
+
+  /** Sends `messages` to a Tauri `Channel` argument of `page`, in order. */
+  private sendChannel(page: Page, channel: { id: number; next: number }, messages: unknown[]) {
+    const first = channel.next;
+    channel.next += messages.length;
+    page
+      .evaluate(
+        ([id, first, messages]) =>
+          messages.forEach((message, i) =>
+            (window as any).__TAURI_INTERNALS__.runCallback(id, { index: first + i, message }),
+          ),
+        [channel.id, first, messages] as const,
+      )
+      .catch((error) => {
+        if (!page.isClosed()) this.unexpected.push(`channel: ${error}`);
+      });
   }
 
   private broadcast(event: string, payload: unknown, label?: string) {
@@ -242,6 +286,69 @@ export class Native {
           defaultModel: "model-a",
           defaultThinking: null,
         };
+      case "ai_prompt": {
+        this.aiPrompts.push(args);
+        const channel = { id: args.onEvent.id, next: 0 };
+        this.aiChannels.set(args.sessionId, channel);
+        // Like the backend: the events come after the command returns.
+        setTimeout(() => this.sendChannel(page, channel, this.aiReplies.shift() ?? []));
+        return null;
+      }
+      case "ai_abort": {
+        // Like the backend: a stopped run ends with an aborted `done`.
+        const channel = this.aiChannels.get(args.sessionId);
+        if (channel) this.sendChannel(page, channel, [{ type: "done", text: "", aborted: true }]);
+        return null;
+      }
+      case "ai_close":
+        this.aiCloses.push(args.sessionId);
+        this.aiChannels.delete(args.sessionId);
+        return null;
+      case "ai_checkpoint_create":
+        if (this.checkpointError) throw new Error(this.checkpointError);
+        return this.checkpoints.shift() ?? null;
+      case "ai_checkpoint_restore":
+        this.restores.push(args.id);
+        return null;
+      case "ai_checkpoint_changes":
+        return structuredClone(this.changedFiles);
+      case "ai_checkpoint_diff":
+        return this.diffText;
+      case "ai_chat_list":
+        return [...this.chats.values()]
+          .filter(({ file }) => file === (args.file ?? null))
+          .map(({ chat }) => chat)
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+      case "ai_chat_create": {
+        const id = `chat${++this.chatIds}`;
+        const chat = { id, archived: false, custom: args.custom ?? undefined, createdAt: 1, updatedAt: 1 };
+        this.chats.set(id, { chat, messages: [], file: args.file ?? null });
+        return structuredClone(chat);
+      }
+      case "ai_chat_get":
+        return structuredClone(this.chats.get(args.id)!.chat);
+      case "ai_chat_rename":
+        this.chats.get(args.id)!.chat.title = args.title;
+        return null;
+      case "ai_chat_set_archived":
+        this.chats.get(args.id)!.chat.archived = args.archived;
+        return null;
+      case "ai_chat_set_custom":
+        this.chats.get(args.id)!.chat.custom = args.custom ?? undefined;
+        return null;
+      case "ai_chat_delete":
+        this.chats.delete(args.id);
+        return null;
+      case "ai_chat_messages":
+        return structuredClone(this.chats.get(args.id)!.messages);
+      case "ai_chat_append": {
+        const stored = this.chats.get(args.id)!;
+        const index = stored.messages.findIndex((item) => item.message.id === args.item.message.id);
+        if (index >= 0) stored.messages[index] = args.item;
+        else stored.messages.push(args.item);
+        stored.chat.updatedAt += 1;
+        return null;
+      }
       case "open_settings_window":
         if (this.settingsWindowError) throw new Error(this.settingsWindowError);
         return null;

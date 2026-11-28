@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Create a `Command` for git that hides the console window on Windows.
-fn git_cmd() -> Command {
+pub(crate) fn git_cmd() -> Command {
     let cmd = Command::new("git");
     #[cfg(target_os = "windows")]
     {

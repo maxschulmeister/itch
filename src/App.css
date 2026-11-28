@@ -1179,8 +1179,9 @@ table.not-prose th {
     padding: 0 !important;
   }
 
-  /* Hide sidebar when printing */
-  [data-sidebar] {
+  /* Hide sidebar and AI chat when printing */
+  [data-sidebar],
+  [data-ai-panel] {
     display: none !important;
   }
 
@@ -1403,4 +1404,66 @@ table.not-prose th {
 .ProseMirror mark {
   background: var(--color-selection);
   color: inherit;
+}
+
+/* Answers in the AI chat panel: compact markdown in the interface font */
+.ai-chat-markdown {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.ai-chat-markdown > :first-child {
+  margin-top: 0;
+}
+.ai-chat-markdown > :last-child {
+  margin-bottom: 0;
+}
+.ai-chat-markdown :where(p, ul, ol, pre, blockquote, table) {
+  margin: 0.6em 0;
+}
+.ai-chat-markdown :where(h1, h2, h3, h4) {
+  margin: 1em 0 0.4em;
+  font-weight: 600;
+  font-size: 1em;
+}
+.ai-chat-markdown h1 {
+  font-size: 1.15em;
+}
+.ai-chat-markdown :where(ul, ol) {
+  padding-left: 1.25em;
+}
+.ai-chat-markdown ul {
+  list-style: disc;
+}
+.ai-chat-markdown ol {
+  list-style: decimal;
+}
+.ai-chat-markdown a {
+  text-decoration: underline;
+}
+.ai-chat-markdown :not(pre) > code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 0.1em 0.3em;
+  border-radius: 0.25rem;
+  background: var(--color-bg-muted);
+}
+.ai-chat-markdown pre {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  padding: 0.6em 0.75em;
+  border-radius: 0.5rem;
+  background: var(--color-bg-muted);
+  overflow-x: auto;
+}
+.ai-chat-markdown blockquote {
+  padding-left: 0.75em;
+  border-left: 2px solid var(--color-border);
+  color: var(--color-text-muted);
+}
+.ai-chat-markdown table {
+  border-collapse: collapse;
+}
+.ai-chat-markdown :where(th, td) {
+  padding: 0.25em 0.5em;
+  border: 1px solid var(--color-border);
 }

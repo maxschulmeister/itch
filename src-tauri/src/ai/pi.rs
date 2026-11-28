@@ -3,12 +3,14 @@
 
 use super::process::{exit_message, kill_tree, read_stderr_tail, SpawnTree};
 use super::{
-    build_prompt, AiEvent, Conversation, Model, ModelList, PromptRequest, Sink, SYSTEM_PROMPT,
+    build_prompt, AiEvent, Conversation, Model, ModelList, PromptRequest, Sink, ToolAccess,
+    SYSTEM_PROMPT,
 };
 use crate::no_window_cmd;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -110,11 +112,27 @@ fn parse_models(response: &Value) -> Result<Vec<PiModel>, String> {
 #[derive(Debug, PartialEq)]
 enum Record {
     TextDelta(String),
-    AssistantEnd { text: String, error: Option<String> },
+    ThinkingDelta(String),
+    ToolStart {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolEnd {
+        id: String,
+        output: String,
+        is_error: bool,
+    },
+    AssistantEnd {
+        text: String,
+        error: Option<String>,
+    },
     PromptAccepted,
     PromptRejected(String),
     ModelSet(Result<(), String>),
-    Settled { aborted: bool },
+    Settled {
+        aborted: bool,
+    },
     Other,
 }
 
@@ -127,6 +145,7 @@ fn parse_record(line: &str) -> Record {
             let event = &value["assistantMessageEvent"];
             match (event["type"].as_str(), event["delta"].as_str()) {
                 (Some("text_delta"), Some(delta)) => Record::TextDelta(delta.to_string()),
+                (Some("thinking_delta"), Some(delta)) => Record::ThinkingDelta(delta.to_string()),
                 _ => Record::Other,
             }
         }
@@ -172,6 +191,30 @@ fn parse_record(line: &str) -> Record {
                     .to_string())
             })
         }
+        Some("tool_execution_start") => {
+            match (value["toolCallId"].as_str(), value["toolName"].as_str()) {
+                (Some(id), Some(name)) => Record::ToolStart {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    input: value["args"].clone(),
+                },
+                _ => Record::Other,
+            }
+        }
+        Some("tool_execution_end") => match value["toolCallId"].as_str() {
+            Some(id) => Record::ToolEnd {
+                id: id.to_string(),
+                output: value["result"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                is_error: value["isError"] == true,
+            },
+            None => Record::Other,
+        },
         Some("agent_settled") => Record::Settled {
             aborted: value["aborted"] == true,
         },
@@ -190,6 +233,13 @@ impl RunTracker {
     fn handle(&mut self, record: Record) -> Option<AiEvent> {
         match record {
             Record::TextDelta(text) => Some(AiEvent::Delta { text }),
+            Record::ThinkingDelta(text) => Some(AiEvent::Reasoning { text }),
+            Record::ToolStart { id, name, input } => Some(AiEvent::ToolCall { id, name, input }),
+            Record::ToolEnd {
+                id,
+                output,
+                is_error,
+            } => Some(AiEvent::tool_result(&id, &output, is_error)),
             Record::AssistantEnd { text, error } => {
                 self.text = text;
                 self.error = error;
@@ -208,26 +258,73 @@ impl RunTracker {
     }
 }
 
-pub fn build_args() -> Vec<String> {
-    [
-        "--mode",
-        "rpc",
-        "--no-session",
-        "--no-tools",
-        "--no-extensions",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-context-files",
-        "--no-mcp",
-        "--no-themes",
-        "--offline",
-        "--no-approve",
-        "--system-prompt",
-        SYSTEM_PROMPT,
-    ]
-    .iter()
-    .map(|arg| arg.to_string())
-    .collect()
+/// The pi tools of a chat with tools: no `bash`, so pi cannot run programs.
+fn tool_names(access: ToolAccess) -> &'static str {
+    match access {
+        ToolAccess::Read => "read,grep,find,ls",
+        ToolAccess::Write => "read,grep,find,ls,edit,write",
+    }
+}
+
+/// The pi extension that keeps tool paths in the notes folder.
+const FOLDER_GUARD: &str = include_str!("pi_folder_guard.ts");
+
+/// The file of the folder guard extension, in the temp folder. It is made
+/// new (`create_new`, so it never writes through a file or link that
+/// exists) on first use, and again when a temp cleaner removed it.
+pub fn folder_guard() -> Result<PathBuf, String> {
+    static GUARD: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let mut guard = GUARD.lock().map_err(|_| "The pi tools are broken.")?;
+    if let Some(path) = guard.as_ref().filter(|path| path.is_file()) {
+        return Ok(path.clone());
+    }
+    let path = std::env::temp_dir().join(format!(
+        "itch-pi-folder-guard-{}-{}.ts",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(FOLDER_GUARD.as_bytes()))
+        .map_err(|e| format!("Could not prepare the pi tools: {e}"))?;
+    *guard = Some(path.clone());
+    Ok(path)
+}
+
+/// Arguments for pi in RPC mode, without user customizations or saved
+/// sessions. `tools`: the tool access of a chat and the folder guard file,
+/// else no tools.
+pub fn build_args(system_prompt: &str, tools: Option<(ToolAccess, &Path)>) -> Vec<String> {
+    let tool_args = match tools {
+        Some((access, guard)) => vec![
+            "--tools",
+            tool_names(access),
+            "-e",
+            guard.to_str().unwrap_or_default(),
+        ],
+        None => vec!["--no-tools"],
+    };
+    ["--mode", "rpc", "--no-session"]
+        .into_iter()
+        .chain(tool_args)
+        .chain([
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-mcp",
+            "--no-themes",
+            "--offline",
+            "--no-approve",
+            "--system-prompt",
+            system_prompt,
+        ])
+        .map(str::to_string)
+        .collect()
 }
 
 struct ActiveRun {
@@ -260,11 +357,19 @@ pub struct PiProcess {
 }
 
 impl PiProcess {
-    pub fn spawn(program: &str, args: &[String], path_env: &str) -> Result<Self, String> {
+    /// Starts pi in `cwd` (the notes folder of chat tools), else in the
+    /// temp folder.
+    pub fn spawn(
+        program: &str,
+        args: &[String],
+        path_env: &str,
+        cwd: Option<&Path>,
+    ) -> Result<Self, String> {
+        let temp = std::env::temp_dir();
         let mut child = no_window_cmd(program)
             .args(args)
             .env("PATH", path_env)
-            .current_dir(std::env::temp_dir())
+            .current_dir(cwd.unwrap_or(&temp))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -455,7 +560,7 @@ fn read_stdout(
             continue;
         };
         if let Some(event) = run.tracker.handle(record) {
-            let finished = !matches!(event, AiEvent::Delta { .. });
+            let finished = event.ends_run();
             (run.sink)(event);
             if finished {
                 slot.active = None;
@@ -544,7 +649,7 @@ fn scoped_models(
 /// models, else all available models. pi resolves the scope patterns.
 pub fn list_models(program: &str, path_env: &str) -> Result<PiModelList, String> {
     let mut child = no_window_cmd(program)
-        .args(build_args())
+        .args(build_args(SYSTEM_PROMPT, None))
         .env("PATH", path_env)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -764,9 +869,22 @@ mod tests {
     }
 
     #[test]
-    fn ignores_thinking_delta() {
+    fn parses_thinking_delta() {
         let line = r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"hmm"}}"#;
-        assert_eq!(parse_record(line), Record::Other);
+        assert_eq!(parse_record(line), Record::ThinkingDelta("hmm".to_string()));
+    }
+
+    #[test]
+    fn tracker_streams_thinking_as_reasoning() {
+        let mut tracker = RunTracker::default();
+        let event = tracker.handle(Record::ThinkingDelta("hmm".to_string()));
+        assert_eq!(
+            event,
+            Some(AiEvent::Reasoning {
+                text: "hmm".to_string()
+            })
+        );
+        assert!(!event.unwrap().ends_run());
     }
 
     #[test]
@@ -911,8 +1029,79 @@ mod tests {
     }
 
     #[test]
+    fn args_turn_on_read_or_write_tools_for_chat_tools() {
+        let tools = |args: Vec<String>| {
+            let i = args.iter().position(|a| a == "--tools").unwrap();
+            assert!(!args.iter().any(|a| a == "--no-tools"));
+            args[i + 1].clone()
+        };
+        let guard = Path::new("/tmp/guard.ts");
+        assert_eq!(
+            tools(build_args("p", Some((ToolAccess::Read, guard)))),
+            "read,grep,find,ls"
+        );
+        assert_eq!(
+            tools(build_args("p", Some((ToolAccess::Write, guard)))),
+            "read,grep,find,ls,edit,write"
+        );
+    }
+
+    #[test]
+    fn tools_load_the_folder_guard_extension() {
+        let args = build_args("p", Some((ToolAccess::Write, Path::new("/tmp/guard.ts"))));
+        let i = args.iter().position(|a| a == "-e").unwrap();
+        assert_eq!(args[i + 1], "/tmp/guard.ts");
+        assert!(!build_args("p", None).iter().any(|a| a == "-e"));
+    }
+
+    #[test]
+    fn the_folder_guard_file_holds_the_extension() {
+        let path = folder_guard().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), FOLDER_GUARD);
+        assert_eq!(folder_guard().unwrap(), path);
+        // A temp cleaner can remove the file: then it is made again.
+        std::fs::remove_file(&path).unwrap();
+        let again = folder_guard().unwrap();
+        assert_eq!(std::fs::read_to_string(&again).unwrap(), FOLDER_GUARD);
+    }
+
+    #[test]
+    fn parses_tool_execution_records() {
+        let start = r#"{"type":"tool_execution_start","toolCallId":"call_1","toolName":"read","args":{"path":"plan.md"}}"#;
+        assert_eq!(
+            parse_record(start),
+            Record::ToolStart {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                input: serde_json::json!({ "path": "plan.md" }),
+            }
+        );
+        let end = r##"{"type":"tool_execution_end","toolCallId":"call_1","toolName":"read","result":{"content":[{"type":"text","text":"# Plan"},{"type":"image"}],"details":{}},"isError":false}"##;
+        assert_eq!(
+            parse_record(end),
+            Record::ToolEnd {
+                id: "call_1".to_string(),
+                output: "# Plan".to_string(),
+                is_error: false,
+            }
+        );
+        let mut tracker = RunTracker::default();
+        assert!(matches!(
+            tracker.handle(parse_record(start)),
+            Some(AiEvent::ToolCall { .. })
+        ));
+        assert!(matches!(
+            tracker.handle(parse_record(end)),
+            Some(AiEvent::ToolResult {
+                is_error: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn args_use_minimal_fixed_setup() {
-        let args = build_args();
+        let args = build_args("Be brief.", None);
         for flag in [
             "--no-session",
             "--no-tools",
@@ -929,7 +1118,7 @@ mod tests {
         }
         assert_eq!(args[0..2], ["--mode", "rpc"]);
         let prompt_index = args.iter().position(|a| a == "--system-prompt").unwrap();
-        assert!(args[prompt_index + 1].contains("Output only the resulting markdown"));
+        assert_eq!(args[prompt_index + 1], "Be brief.");
         assert!(!args.iter().any(|a| a == "--model"));
     }
 
@@ -950,7 +1139,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 printf '%s\n' '{"type":"agent_settled","aborted":false}'
 sleep 30"#,
         );
-        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path()).unwrap();
+        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path(), None).unwrap();
         let (sink, rx) = channel_sink();
         process.prompt(&request(None), sink).unwrap();
         let (streamed, end) = collect_run(&rx);
@@ -971,7 +1160,7 @@ sleep 30"#,
         let log = std::env::temp_dir().join(format!("itch-fake-pi-log-{}", std::process::id()));
         let _ = std::fs::remove_file(&log);
         let (_script, program) = logging_fake_pi(&log, "");
-        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path()).unwrap();
+        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path(), None).unwrap();
         for thinking in [Some("low"), Some("low"), None, Some("high")] {
             let (sink, rx) = channel_sink();
             let req = PromptRequest {
@@ -1048,7 +1237,7 @@ done"#,
             &log,
             r#"{"type":"response","command":"set_model","success":true,"data":{}}"#,
         );
-        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path()).unwrap();
+        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path(), None).unwrap();
         for model in [
             Some("openai-codex/gpt-5.5"),
             Some("openai-codex/gpt-5.5"),
@@ -1090,7 +1279,7 @@ done"#,
             &log,
             r#"{"type":"response","command":"set_model","success":false,"error":"Model not found: nope/x"}"#,
         );
-        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path()).unwrap();
+        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path(), None).unwrap();
         for _ in 0..2 {
             let (sink, rx) = channel_sink();
             let req = PromptRequest {
@@ -1119,7 +1308,7 @@ done"#,
     #[test]
     fn process_rejects_a_model_without_provider() {
         let (_script, program) = fake_pi("while read line; do :; done");
-        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path()).unwrap();
+        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path(), None).unwrap();
         let (sink, _rx) = channel_sink();
         let req = PromptRequest {
             model: Some("gpt-5.5".to_string()),
@@ -1268,7 +1457,7 @@ sleep 30"#,
     #[test]
     fn process_exit_during_run_reports_stderr() {
         let (_script, program) = fake_pi(r#"echo 'Error: Model "x/y" not found.' >&2; exit 1"#);
-        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path()).unwrap();
+        let mut process = PiProcess::spawn(&program, &[], &get_expanded_path(), None).unwrap();
         let (sink, rx) = channel_sink();
         let expected = "pi stopped unexpectedly: Error: Model \"x/y\" not found.";
         match process.prompt(&request(None), sink) {
@@ -1292,7 +1481,7 @@ sleep 30"#,
     #[test]
     fn dropping_the_process_kills_it() {
         let (_script, program) = fake_pi("while read line; do :; done");
-        let process = PiProcess::spawn(&program, &[], &get_expanded_path()).unwrap();
+        let process = PiProcess::spawn(&program, &[], &get_expanded_path(), None).unwrap();
         let pid = process.child.id().to_string();
         drop(process);
         let still_running = std::process::Command::new("kill")
@@ -1327,7 +1516,8 @@ sleep 30"#,
         let default_model = list.default_model.expect("a default model");
         assert!(list.models.iter().any(|m| m.key() == default_model));
 
-        let mut process = PiProcess::spawn(&program, &build_args(), &path).unwrap();
+        let mut process =
+            PiProcess::spawn(&program, &build_args(SYSTEM_PROMPT, None), &path, None).unwrap();
         let (sink, rx) = channel_sink();
         let missing = PromptRequest {
             model: Some("nope/missing-model".to_string()),
@@ -1358,7 +1548,8 @@ sleep 30"#,
         let path = crate::ai::search_path();
         let program = crate::ai::resolve_program(crate::ai::Provider::Pi, None, &path)
             .expect("pi on PATH");
-        let mut process = PiProcess::spawn(&program, &build_args(), &path).unwrap();
+        let mut process =
+            PiProcess::spawn(&program, &build_args(SYSTEM_PROMPT, None), &path, None).unwrap();
 
         let (sink, rx) = channel_sink();
         // Set PI_TEST_MODEL (provider/model) to test with a model that is not the default.
@@ -1370,6 +1561,8 @@ sleep 30"#,
             thinking: None,
             model: std::env::var("PI_TEST_MODEL").ok(),
             read_only: false,
+            kind: crate::ai::SessionKind::Inline,
+            tools: None,
         };
         process.prompt(&first, sink).unwrap();
         let (streamed, end) = collect_run(&rx);
@@ -1397,7 +1590,10 @@ sleep 30"#,
         let first_delta = rx
             .recv_timeout(std::time::Duration::from_secs(120))
             .expect("no delta");
-        assert!(matches!(first_delta, AiEvent::Delta { .. }));
+        assert!(matches!(
+            first_delta,
+            AiEvent::Delta { .. } | AiEvent::Reasoning { .. }
+        ));
         process.abort().unwrap();
         let (_, end) = collect_run(&rx);
         println!("abort: {end:?}");
