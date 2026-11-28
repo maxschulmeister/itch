@@ -418,7 +418,7 @@ test("the file window has the chat too: about its file, without tools", async ({
   await expect(panel.getByRole("button", { name: "Replace the selection" })).toBeEnabled();
   await expect(panel.getByRole("button", { name: "Replace the whole file" })).toHaveCount(0);
 
-  // A new chat keeps the old one in the chat list, while the window is open.
+  // A new chat keeps the old one in the chat list.
   await panel.getByRole("button", { name: "New chat" }).click();
   await expect(panel.getByText("A shorter text.")).toHaveCount(0);
   await expect(panel.getByText("Ask about this file or a selection.")).toBeVisible();
@@ -426,7 +426,14 @@ test("the file window has the chat too: about its file, without tools", async ({
   await panel.getByRole("button", { name: "Make it shorter" }).click();
   await expect(panel.getByRole("heading", { name: "Make it shorter" })).toBeVisible();
   await expect(panel.getByText("A shorter text.")).toBeVisible();
-  expect(native.count("ai_chat_create")).toBe(0);
+
+  // The chats belong to the file: they are there when the file opens again.
+  expect([...native.chats.values()].map((entry) => entry.file)).toEqual([FILE_PATH]);
+  await page.reload();
+  await page.getByRole("button", { name: /^Ask AI/ }).click();
+  await panel.getByRole("button", { name: "Show chats" }).click();
+  await panel.getByRole("button", { name: "Make it shorter" }).click();
+  await expect(panel.getByText("A shorter text.")).toBeVisible();
 });
 
 test("a selected item without text, such as a rule, is a selection too", async ({ page, native }) => {

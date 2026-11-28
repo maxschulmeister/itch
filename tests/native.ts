@@ -54,7 +54,8 @@ export class Native {
    */
   shows: { background: number[]; pixel: Buffer }[] = [];
   /** The chats of the AI panel, by id, like the backend chat storage. */
-  chats = new Map<string, { chat: Args; messages: Args[] }>();
+  /** `file`: the file of a file window chat, else null (the notes folder). */
+  chats = new Map<string, { chat: Args; messages: Args[]; file: string | null }>();
   /** The `ai_prompt` calls. */
   aiPrompts: Args[] = [];
   /** The session ids of the `ai_close` calls. */
@@ -313,12 +314,13 @@ export class Native {
         return this.diffText;
       case "ai_chat_list":
         return [...this.chats.values()]
+          .filter(({ file }) => file === (args.file ?? null))
           .map(({ chat }) => chat)
           .sort((a, b) => b.updatedAt - a.updatedAt);
       case "ai_chat_create": {
         const id = `chat${++this.chatIds}`;
         const chat = { id, archived: false, custom: args.custom ?? undefined, createdAt: 1, updatedAt: 1 };
-        this.chats.set(id, { chat, messages: [] });
+        this.chats.set(id, { chat, messages: [], file: args.file ?? null });
         return structuredClone(chat);
       }
       case "ai_chat_get":

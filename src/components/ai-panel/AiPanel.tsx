@@ -13,7 +13,7 @@ import {
 import { cn } from "../../lib/utils";
 import { useNotesActions } from "../../context/NotesContext";
 import { createCheckpoint } from "../../services/checkpoints";
-import { folderChatStore, memoryChatStore } from "../../services/aiChats";
+import { chatStore } from "../../services/aiChats";
 import { ArrowLeftIcon, ListIcon, PlusIcon, TrashIcon, XIcon } from "../icons";
 import { createChatAdapter } from "./chatModelAdapter";
 import { createChatListAdapter } from "./chatThreadList";
@@ -64,26 +64,32 @@ export const AiPanel = memo(function AiPanel({
 });
 
 /**
- * The AI chat panel of a file window: chats about its file, kept in memory
- * while the window is open, without tools. Changes reach the file only
- * through the editor.
+ * The AI chat panel of a file window: chats about its file, saved per file
+ * path, without tools. Changes reach the file only through the editor.
  */
 export const FileAiPanel = memo(function FileAiPanel({
+  filePath,
   editor,
   file,
   hidden,
   onClose,
 }: {
+  /** The path of the file, also of an untitled file. Its chats go by it. */
+  filePath: string;
   editor: TiptapEditor | null;
+  /** The file as the chat sees it, once the editor shows it. */
   file: PanelNote | null;
   hidden: boolean;
   onClose: () => void;
 }) {
+  // The store reads the newest path: saving an untitled file changes it.
+  const pathRef = useRef(filePath);
+  pathRef.current = filePath;
   const { chatModel, context, selectionLabel, adapter } = useChatSetup(editor, file, {
     tools: false,
   });
   const listAdapter = useMemo(
-    () => createChatListAdapter("file-window", memoryChatStore(), adapter.close),
+    () => createChatListAdapter("file-window", chatStore(() => pathRef.current), adapter.close),
     [adapter],
   );
   const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);
@@ -184,7 +190,7 @@ function FolderChatPanel({
   });
 
   const listAdapter = useMemo(
-    () => createChatListAdapter(folder, folderChatStore, adapter.close),
+    () => createChatListAdapter(folder, chatStore(), adapter.close),
     [folder, adapter],
   );
   const runtimeHook = useCallback(() => useLocalRuntime(adapter), [adapter]);

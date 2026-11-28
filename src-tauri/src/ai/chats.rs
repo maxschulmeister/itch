@@ -1,6 +1,7 @@
 //! Chats of the AI panel, stored per notes folder outside the folder:
 //! `{app_data}/chats/{folder-key}/{chat-id}/chat.json` (metadata) and
-//! `messages.json` (assistant-ui message items, opaque to Itch).
+//! `messages.json` (assistant-ui message items, opaque to Itch). The chats
+//! of a file window are in `{app_data}/file-chats/{file-key}`.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -196,80 +197,147 @@ pub fn append(dir: &Path, id: &str, item: MessageItem) -> Result<(), String> {
     write(&path.join(CHAT_FILE), &chat)
 }
 
-/// Runs `f` on the chats folder of the open notes folder, in a blocking
-/// thread.
+/// The chats of a file outside the notes folder, per file path. The path
+/// only names the folder: Itch does not read the file here.
+pub(crate) fn file_chats_dir(app_data: &Path, file: &str) -> PathBuf {
+    app_data
+        .join("file-chats")
+        .join(crate::storage::folder_key_of(file))
+}
+
+/// Moves the chats in `from` to `to`, for example when an untitled file is
+/// saved. The chats in `to` stay.
+pub(crate) fn move_chats(from: &Path, to: &Path) -> Result<(), String> {
+    if !from.exists() {
+        return Ok(());
+    }
+    let _lock = write_lock();
+    let failed = |e: std::io::Error| format!("Could not move the chats: {e}");
+    if !to.exists() {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        return std::fs::rename(from, to).map_err(failed);
+    }
+    for entry in std::fs::read_dir(from).map_err(failed)?.flatten() {
+        let target = to.join(entry.file_name());
+        if !target.exists() {
+            std::fs::rename(entry.path(), target).map_err(failed)?;
+        }
+    }
+    std::fs::remove_dir_all(from).map_err(failed)
+}
+
+/// Deletes all chats in `dir`, for example of an untitled file that the
+/// user does not save.
+pub(crate) fn delete_chats(dir: &Path) -> Result<(), String> {
+    let _lock = write_lock();
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Could not delete the chats: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Runs `f` on the chats folder of `file`, else of the open notes folder,
+/// in a blocking thread.
 async fn with_chats<T: Send + 'static>(
     app_state: State<'_, AppState>,
+    file: Option<String>,
     f: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    super::with_folder_data(&app_state, "chats", move |dir, _| f(dir)).await
+    let Some(file) = file else {
+        return super::with_folder_data(&app_state, "chats", move |dir, _| f(dir)).await;
+    };
+    let dir = file_chats_dir(&app_state.app_data_dir, &file);
+    tauri::async_runtime::spawn_blocking(move || f(&dir))
+        .await
+        .map_err(|e| format!("The AI chat storage failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn ai_chat_list(app_state: State<'_, AppState>) -> Result<Vec<Chat>, String> {
-    with_chats(app_state, |dir| Ok(list(dir))).await
+pub async fn ai_chat_list(
+    app_state: State<'_, AppState>,
+    file: Option<String>,
+) -> Result<Vec<Chat>, String> {
+    with_chats(app_state, file, |dir| Ok(list(dir))).await
 }
 
 #[tauri::command]
 pub async fn ai_chat_create(
     app_state: State<'_, AppState>,
+    file: Option<String>,
     custom: Option<Map<String, Value>>,
 ) -> Result<Chat, String> {
-    with_chats(app_state, move |dir| create(dir, custom)).await
+    with_chats(app_state, file, move |dir| create(dir, custom)).await
 }
 
 #[tauri::command]
-pub async fn ai_chat_get(app_state: State<'_, AppState>, id: String) -> Result<Chat, String> {
-    with_chats(app_state, move |dir| get(dir, &id)).await
+pub async fn ai_chat_get(
+    app_state: State<'_, AppState>,
+    file: Option<String>,
+    id: String,
+) -> Result<Chat, String> {
+    with_chats(app_state, file, move |dir| get(dir, &id)).await
 }
 
 #[tauri::command]
 pub async fn ai_chat_rename(
     app_state: State<'_, AppState>,
+    file: Option<String>,
     id: String,
     title: String,
 ) -> Result<(), String> {
-    with_chats(app_state, move |dir| rename(dir, &id, &title)).await
+    with_chats(app_state, file, move |dir| rename(dir, &id, &title)).await
 }
 
 #[tauri::command]
 pub async fn ai_chat_set_archived(
     app_state: State<'_, AppState>,
+    file: Option<String>,
     id: String,
     archived: bool,
 ) -> Result<(), String> {
-    with_chats(app_state, move |dir| set_archived(dir, &id, archived)).await
+    with_chats(app_state, file, move |dir| set_archived(dir, &id, archived)).await
 }
 
 #[tauri::command]
 pub async fn ai_chat_set_custom(
     app_state: State<'_, AppState>,
+    file: Option<String>,
     id: String,
     custom: Option<Map<String, Value>>,
 ) -> Result<(), String> {
-    with_chats(app_state, move |dir| set_custom(dir, &id, custom)).await
+    with_chats(app_state, file, move |dir| set_custom(dir, &id, custom)).await
 }
 
 #[tauri::command]
-pub async fn ai_chat_delete(app_state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_chats(app_state, move |dir| delete(dir, &id)).await
+pub async fn ai_chat_delete(
+    app_state: State<'_, AppState>,
+    file: Option<String>,
+    id: String,
+) -> Result<(), String> {
+    with_chats(app_state, file, move |dir| delete(dir, &id)).await
 }
 
 #[tauri::command]
 pub async fn ai_chat_messages(
     app_state: State<'_, AppState>,
+    file: Option<String>,
     id: String,
 ) -> Result<Vec<MessageItem>, String> {
-    with_chats(app_state, move |dir| messages(dir, &id)).await
+    with_chats(app_state, file, move |dir| messages(dir, &id)).await
 }
 
 #[tauri::command]
 pub async fn ai_chat_append(
     app_state: State<'_, AppState>,
+    file: Option<String>,
     id: String,
     item: MessageItem,
 ) -> Result<(), String> {
-    with_chats(app_state, move |dir| append(dir, &id, item)).await
+    with_chats(app_state, file, move |dir| append(dir, &id, item)).await
 }
 
 #[cfg(test)]
@@ -289,6 +357,46 @@ mod tests {
                     .clone(),
             run_config: None,
         }
+    }
+
+    #[test]
+    fn each_file_has_its_own_chats_apart_from_the_notes_folder() {
+        let app_data = Path::new("/data");
+        let a = file_chats_dir(app_data, "/files/a.md");
+        assert!(a.starts_with("/data/file-chats"));
+        assert_ne!(a, file_chats_dir(app_data, "/files/b.md"));
+        assert_eq!(a, file_chats_dir(app_data, "/files/a.md"));
+    }
+
+    #[test]
+    fn moving_chats_keeps_them_and_joins_the_chats_of_the_target() {
+        let temp = TempFile::new("chats-move");
+        let (from, to) = (temp.path.join("from"), temp.path.join("to"));
+        let moved = create(&from, None).unwrap();
+        move_chats(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(list(&to), vec![moved.clone()]);
+
+        let other = temp.path.join("other");
+        let joined = create(&other, None).unwrap();
+        move_chats(&other, &to).unwrap();
+        let mut ids: Vec<String> = list(&to).into_iter().map(|chat| chat.id).collect();
+        ids.sort();
+        let mut expected = vec![moved.id, joined.id];
+        expected.sort();
+        assert_eq!(ids, expected);
+        // No chats: nothing to do.
+        move_chats(&temp.path.join("none"), &to).unwrap();
+    }
+
+    #[test]
+    fn deleting_chats_removes_them() {
+        let temp = TempFile::new("chats-delete");
+        let dir = temp.path.join("chats");
+        create(&dir, None).unwrap();
+        delete_chats(&dir).unwrap();
+        assert!(!dir.exists());
+        delete_chats(&dir).unwrap();
     }
 
     fn custom(value: Value) -> Option<Map<String, Value>> {

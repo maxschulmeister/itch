@@ -364,6 +364,7 @@ export function PreviewApp({
       />
       {aiPanelMounted && (
         <FileAiPanel
+          filePath={filePath}
           editor={chatFile ? editor : null}
           file={chatFile}
           hidden={!aiPanelOpen || focusMode}

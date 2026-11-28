@@ -3323,6 +3323,12 @@ fn open_untitled_file(app: &AppHandle) -> Result<(), String> {
     let path = path
         .canonicalize()
         .map_err(|e| format!("Cannot resolve file path: {}", e))?;
+    // A new file has no chats, also when an old untitled file had its name.
+    let app_data = app.state::<AppState>().app_data_dir.clone();
+    ai::chats::delete_chats(&ai::chats::file_chats_dir(
+        &app_data,
+        &path.to_string_lossy(),
+    ))?;
     let number = UNTITLED_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
     let label = format!("{}{}", UNTITLED_LABEL_PREFIX, number);
     build_file_window(app, &label, &path.to_string_lossy(), true)?;
@@ -3346,6 +3352,8 @@ async fn save_untitled_file(
     path: String,
 ) -> Result<FileContent, String> {
     let source = file_in_dir(&untitled_dir(&app)?, &source)?;
+    let app_data = app.state::<AppState>().app_data_dir.clone();
+    let source_chats = ai::chats::file_chats_dir(&app_data, &source.to_string_lossy());
     let content = fs::read_to_string(&source)
         .await
         .map_err(|e| format!("Cannot read file: {}", e))?;
@@ -3356,6 +3364,11 @@ async fn save_untitled_file(
     // The user can select the untitled file itself in the save dialog
     if target != source {
         let _ = fs::remove_file(&source).await;
+        // The chats of the file go with it.
+        let target_chats = ai::chats::file_chats_dir(&app_data, &target.to_string_lossy());
+        if let Err(e) = ai::chats::move_chats(&source_chats, &target_chats) {
+            eprintln!("{e}");
+        }
     }
 
     if let Some(folder) = target.parent() {
@@ -3372,6 +3385,9 @@ async fn save_untitled_file(
 #[tauri::command]
 async fn discard_untitled_file(app: AppHandle, path: String) -> Result<(), String> {
     let file = file_in_dir(&untitled_dir(&app)?, &path)?;
+    let app_data = app.state::<AppState>().app_data_dir.clone();
+    // Its chats go too.
+    ai::chats::delete_chats(&ai::chats::file_chats_dir(&app_data, &file.to_string_lossy()))?;
     fs::remove_file(file)
         .await
         .map_err(|e| format!("Cannot delete file: {}", e))

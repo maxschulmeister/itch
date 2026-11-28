@@ -5,8 +5,8 @@ import type { FileRestore } from "./useFileRestore";
 import type { ChatModel } from "./useChatModel";
 
 /**
- * `folder`: the notes folder, with saved chats, checkpoints, tools and
- * mentions. `file`: a file window, with chats about its file in memory.
+ * `folder`: the notes folder, with its chats, checkpoints, tools and
+ * mentions. `file`: a file window, with the chats about its file.
  */
 export type PanelScope = "folder" | "file";
 
