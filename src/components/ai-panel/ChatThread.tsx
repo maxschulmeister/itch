@@ -40,6 +40,7 @@ import { ChangedFiles } from "./ChangedFiles";
 import { messageCheckpoint, messageText } from "./chatPrompt";
 import { noteFolders } from "../../lib/folderTree";
 import { SelectionLabelContext, usePanel, type PanelScope } from "./panelContext";
+import { NO_TEXT_SELECTION } from "./useChatContext";
 import { PanelIconButton } from "./PanelIconButton";
 
 /** The open chat: its messages and the composer. */
@@ -554,7 +555,7 @@ function ContextBadges() {
         ))}
       {selectionLabel && (
         <Badge
-          label={`“${selectionLabel}”`}
+          label={selectionLabel === NO_TEXT_SELECTION ? selectionLabel : `“${selectionLabel}”`}
           removeLabel="Do not send the selection"
           onRemove={context.dismissSelection}
         />

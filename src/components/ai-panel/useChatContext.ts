@@ -38,6 +38,9 @@ export interface ChatContextState {
 
 const LABEL_MAX_CHARS = 60;
 
+/** The label of a selection without text, such as an image or a rule. */
+export const NO_TEXT_SELECTION = "Selected item";
+
 /** The file of a note in the notes folder: its id with `.md`. */
 const notePath = (id: string) => `${id}.md`;
 
@@ -68,7 +71,7 @@ export function useChatContext(
       // Read only the start: the label is short.
       const end = Math.min(to, from + LABEL_MAX_CHARS * 4);
       const text = empty ? "" : editor.state.doc.textBetween(from, end, " ").trim();
-      setSelection(text ? text.slice(0, LABEL_MAX_CHARS) : null);
+      setSelection(empty ? null : text ? text.slice(0, LABEL_MAX_CHARS) : NO_TEXT_SELECTION);
       setDismissed(false);
     };
     update();

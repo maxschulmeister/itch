@@ -426,3 +426,27 @@ test("the file window has the chat too: about its file, without tools or history
   await expect(panel.getByText("A shorter text.")).toHaveCount(0);
   await expect(panel.getByText("Ask about this file or a selection.")).toBeVisible();
 });
+
+test("a selected item without text, such as a rule, is a selection too", async ({ page, native }) => {
+  native.file.content = `# Note\n\n${FILE_TEXT}\n\n---\n`;
+  await native.openFileWindow(page);
+  await page.getByRole("button", { name: /^Ask AI/ }).click();
+  const panel = page.getByRole("complementary", { name: "AI chat" });
+  native.aiReplies.push(answer("Ok."));
+  await panel.getByRole("textbox", { name: "Message" }).fill("What is this?");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Ok.")).toBeVisible();
+
+  await page.locator(".ProseMirror hr").click();
+  await expect(panel.getByRole("button", { name: "Do not send the selection" })).toBeVisible();
+  await expect(panel.getByText("Selected item", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Replace the selection" })).toBeEnabled();
+  await expect(panel.getByRole("button", { name: "Replace the whole file" })).toHaveCount(0);
+
+  // The next turn sends the selected item.
+  native.aiReplies.push(answer("A rule."));
+  await panel.getByRole("textbox", { name: "Message" }).fill("And this?");
+  await panel.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(panel.getByText("A rule.")).toBeVisible();
+  expect(native.aiPrompts[1].request.instruction).toContain('<selection note="Note">\n---\n</selection>');
+});
