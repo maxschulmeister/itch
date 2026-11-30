@@ -3277,6 +3277,10 @@ static UNTITLED_WINDOWS: AtomicU32 = AtomicU32::new(0);
 #[derive(Default)]
 struct Quitting(AtomicBool);
 
+/// True when the app starts again after the quit, to use an installed update.
+#[derive(Default)]
+struct Restarting(AtomicBool);
+
 fn untitled_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
@@ -3401,12 +3405,21 @@ async fn discard_untitled_file(app: AppHandle, path: String) -> Result<(), Strin
 }
 
 #[tauri::command]
-fn cancel_quit(quitting: State<Quitting>) {
+fn cancel_quit(quitting: State<Quitting>, restarting: State<Restarting>) {
     quitting.0.store(false, Ordering::SeqCst);
+    restarting.0.store(false, Ordering::SeqCst);
 }
 
-/// Close the next untitled window, so that it can ask to save, or quit when none is left.
-/// `closed` is the label of a window that is closing now.
+/// Quit like the Quit menu item, then start the app again.
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    app.state::<Restarting>().0.store(true, Ordering::SeqCst);
+    app.state::<Quitting>().0.store(true, Ordering::SeqCst);
+    close_next_untitled_or_exit(&app, "");
+}
+
+/// Close the next untitled window, so that it can ask to save, or quit (or restart)
+/// when none is left. `closed` is the label of a window that is closing now.
 fn close_next_untitled_or_exit(app: &AppHandle, closed: &str) {
     let next = app
         .webview_windows()
@@ -3417,6 +3430,7 @@ fn close_next_untitled_or_exit(app: &AppHandle, closed: &str) {
             let _ = window.set_focus();
             let _ = window.close();
         }
+        None if app.state::<Restarting>().0.load(Ordering::SeqCst) => app.request_restart(),
         None => app.exit(0),
     }
 }
@@ -3593,6 +3607,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(PendingOpenedFiles(Mutex::new(Some(Vec::new()))))
         .manage(Quitting::default())
+        .manage(Restarting::default())
         // Single-instance: forward CLI args from subsequent launches to the running instance
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             if open_paths(app, &cli_paths(&args, &cwd)) {
@@ -3603,6 +3618,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol(
             connections::ASSET_PROTOCOL,
             connections::handle_asset_request,
@@ -3801,6 +3817,7 @@ pub fn run() {
             save_untitled_file,
             discard_untitled_file,
             cancel_quit,
+            restart_app,
             open_settings_window,
             show_settings_window,
             get_recent_files,

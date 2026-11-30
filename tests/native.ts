@@ -91,6 +91,12 @@ export class Native {
   changedFiles: Args[] = [];
   /** The reply of `ai_checkpoint_diff`. */
   diffText = "";
+  /** The version that the update feed offers. Null: Itch is up to date. */
+  updateVersion: string | null = null;
+  /** When set, the update check fails with this error. */
+  updateCheckError: string | null = null;
+  /** When set, the update download fails with this error. */
+  updateInstallError: string | null = null;
   private settingsLoaded: Promise<void> = Promise.resolve();
 
   /** Holds `get_settings` replies until the returned function is called. */
@@ -401,6 +407,23 @@ export class Native {
       case "show_settings_window":
         return this.show(page, args);
       case "set_title_bar_theme":
+        return null;
+      case "plugin:app|version":
+        return "1.2.0";
+      case "plugin:updater|check":
+        if (this.updateCheckError) throw new Error(this.updateCheckError);
+        return this.updateVersion
+          ? { rid: 1, currentVersion: "1.2.0", version: this.updateVersion, rawJson: {} }
+          : null;
+      case "plugin:updater|download_and_install":
+        if (this.updateInstallError) throw new Error(this.updateInstallError);
+        this.sendChannel(page, { id: args.onEvent.id, next: 0 }, [
+          { event: "Started", data: { contentLength: 100 } },
+          { event: "Progress", data: { chunkLength: 100 } },
+          { event: "Finished" },
+        ]);
+        return null;
+      case "restart_app":
         return null;
     }
     // The labels of the open windows, for Window.getByLabel and getAllWindows.

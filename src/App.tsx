@@ -19,6 +19,7 @@ import { SettingsPage } from "./components/settings";
 import { SpinnerIcon } from "./components/icons";
 import { KeyboardShortcutsModal } from "./components/shortcuts/KeyboardShortcutsModal";
 import { PreviewApp } from "./components/preview/PreviewApp";
+import { offerUpdate } from "./components/updates/UpdateToast";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import * as filesService from "./services/files";
@@ -121,6 +122,12 @@ function AppContent() {
   const displayItems = useMemo(() => {
     return searchQuery.trim() ? searchResults : notes;
   }, [searchQuery, searchResults, notes]);
+
+  // Offer a new version after the start, so that the check does not slow it.
+  useEffect(() => {
+    const timer = setTimeout(() => offerUpdate(false), 3000);
+    return () => clearTimeout(timer);
+  }, []);
 
   // File > New File creates a note when the library window has the focus
   useEffect(() => {
