@@ -40,6 +40,7 @@ import { ChangedFiles } from "./ChangedFiles";
 import { messageCheckpoint, messageText } from "./chatPrompt";
 import { noteFolders } from "../../lib/folderTree";
 import { SelectionLabelContext, usePanel, type PanelScope } from "./panelContext";
+import { isOutsideNotesFolder } from "./useChatContext";
 import { PanelIconButton } from "./PanelIconButton";
 
 /** The open chat: its messages and the composer. */
@@ -305,10 +306,9 @@ function AssistantActions() {
       <PanelIconButton label="Insert at the cursor" disabled={!editor || !text} onClick={() => apply("cursor")}>
         <ArrowDownToLineIcon className="w-3.5 h-3.5" />
       </PanelIconButton>
-      {/* The AI tools cannot change a document outside the notes folder (a
-          file window, a connection document): the answer can replace it.
-          Cmd+Z undoes it. */}
-      {context.activeNote?.path !== undefined && !context.hasSelection ? (
+      {/* The AI tools cannot change a document outside the notes folder: the
+          answer can replace it. Cmd+Z undoes it. */}
+      {context.activeNote && isOutsideNotesFolder(context.activeNote) && !context.hasSelection ? (
         <PanelIconButton label="Replace the whole document" disabled={!editor || !text} onClick={() => apply("document")}>
           <ReplaceIcon className="w-3.5 h-3.5" />
         </PanelIconButton>

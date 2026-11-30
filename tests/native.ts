@@ -3,6 +3,15 @@ import { expect, type Page } from "@playwright/test";
 
 export const FILE_PATH = "/tmp/note.md";
 export const FILE_TEXT = "Text from the standalone file.";
+/** The AI events of a complete answer with `text`. */
+export function answer(text: string) {
+  return [
+    { type: "reasoning", text: "Let me read it." },
+    { type: "delta", text },
+    { type: "done", text, aborted: false },
+  ];
+}
+
 export const UNTITLED_PATH = "/app-data/untitled/Untitled.md";
 
 // The official Tauri IPC mock (mockIPC/mockWindows), as a classic script so it
@@ -128,6 +137,15 @@ export class Native {
     await expect(page.locator(".ProseMirror")).toBeVisible();
   }
 
+  /** The library with the notes "plan" and "ideas", and "plan" open. */
+  async openLibrary(page: Page) {
+    this.notesFolder = "/tmp/notes";
+    this.notes = { plan: "# Plan\n\nShip the panel.", ideas: "# Ideas\n\nMore tests." };
+    await this.open(page, "/", "main");
+    await page.getByText("Ship the panel.").click();
+    await expect(page.locator(".ProseMirror")).toContainText("Ship the panel.");
+  }
+
   async openFileWindow(page: Page) {
     await this.open(page, `/?mode=preview&file=${encodeURIComponent(FILE_PATH)}`, "preview");
     await expect(page.locator(".ProseMirror")).toContainText(FILE_TEXT);
@@ -221,21 +239,28 @@ export class Native {
       case "connection_request": {
         // A small Outline server: one collection with one document.
         const doc = this.outline;
+        const document = {
+          id: "doc1",
+          title: doc?.title,
+          text: doc?.text,
+          revision: 1,
+          updatedAt: "2026-01-01T00:00:00Z",
+          collectionId: "col1",
+          parentDocumentId: null,
+          url: "/doc/doc1",
+        };
         const data: Record<string, unknown> = {
           "/api/collections.list": [{ id: "col1", name: "Handbook", index: "a" }],
           "/api/collections.documents": [{ id: "doc1", title: doc?.title, children: [] }],
-          "/api/documents.info": {
-            id: "doc1",
-            title: doc?.title,
-            text: doc?.text,
-            revision: 1,
-            updatedAt: "2026-01-01T00:00:00Z",
-            collectionId: "col1",
-            parentDocumentId: null,
-            url: "/doc/doc1",
-          },
+          "/api/documents.info": document,
+          // The autosave of an edit.
+          "/api/documents.update": { ...document, revision: 2 },
         };
-        return { status: 200, body: { data: data[args.path] ?? {} }, retryAfter: null };
+        if (!doc || !(args.path in data)) {
+          this.unexpected.push(`connection_request ${args.path}`);
+          return { status: 404, body: { message: "Not in the test server" }, retryAfter: null };
+        }
+        return { status: 200, body: { data: data[args.path] }, retryAfter: null };
       }
       case "get_default_ignored_patterns":
         return ["node_modules", ".git"];

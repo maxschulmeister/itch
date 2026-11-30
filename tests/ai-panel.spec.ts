@@ -1,5 +1,5 @@
 import { test as base, expect, type Page } from "@playwright/test";
-import { FILE_PATH, FILE_TEXT, Native } from "./native";
+import { FILE_PATH, FILE_TEXT, Native, answer } from "./native";
 
 const test = base.extend<{ native: Native }>({
   native: async ({}, use) => {
@@ -9,22 +9,6 @@ const test = base.extend<{ native: Native }>({
   },
 });
 
-function answer(text: string) {
-  return [
-    { type: "reasoning", text: "Let me read it." },
-    { type: "delta", text },
-    { type: "done", text, aborted: false },
-  ];
-}
-
-async function openLibrary(page: Page, native: Native) {
-  native.notesFolder = "/tmp/notes";
-  native.notes = { plan: "# Plan\n\nShip the panel.", ideas: "# Ideas\n\nMore tests." };
-  await native.open(page, "/", "main");
-  await page.getByText("Ship the panel.").click();
-  await expect(page.locator(".ProseMirror")).toContainText("Ship the panel.");
-}
-
 async function openPanel(page: Page) {
   await page.getByRole("button", { name: /^Ask AI/ }).click();
   const panel = page.getByRole("complementary", { name: "AI chat" });
@@ -33,7 +17,7 @@ async function openPanel(page: Page) {
 }
 
 test("the top bar button opens the chat, and a chat turn sends the open note", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   native.aiReplies.push(answer("The plan is to ship the panel."));
 
@@ -53,7 +37,7 @@ test("the top bar button opens the chat, and a chat turn sends the open note", a
 });
 
 test("a follow-up continues the session, and a retry starts a new one with the transcript", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   const input = panel.getByRole("combobox", { name: "Message" });
   native.aiReplies.push(answer("First answer."), answer("Second answer."), answer("Second, again."));
@@ -79,7 +63,7 @@ test("a follow-up continues the session, and a retry starts a new one with the t
 });
 
 test("Stop ends the answer, and the next message starts again with the transcript", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   const input = panel.getByRole("combobox", { name: "Message" });
   native.aiReplies.push([{ type: "delta", text: "Partial" }], answer("Full answer."));
@@ -99,7 +83,7 @@ test("Stop ends the answer, and the next message starts again with the transcrip
 });
 
 test("editing a message starts a new branch in a new session", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   native.aiReplies.push(answer("About one."), answer("About uno."));
   await panel.getByRole("combobox", { name: "Message" }).fill("One");
@@ -119,7 +103,7 @@ test("editing a message starts a new branch in a new session", async ({ page, na
 });
 
 test("a removed note badge and a [[ mention change the context", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   const input = panel.getByRole("combobox", { name: "Message" });
   native.aiReplies.push(answer("Ok."));
@@ -184,7 +168,7 @@ test("a [[ mention can name a folder: the prompt gets its path, not its notes", 
 });
 
 test("Replace puts the answer in place of the selection", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   native.aiReplies.push(answer("Ship it now."));
   await page.locator(".ProseMirror").getByText("Ship the panel.").click({ clickCount: 3 });
@@ -201,7 +185,7 @@ test("Replace puts the answer in place of the selection", async ({ page, native 
 });
 
 test("deleting a chat removes it and stops its tool", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   native.aiReplies.push(answer("Bye."));
   await panel.getByRole("combobox", { name: "Message" }).fill("Temp");
@@ -217,7 +201,7 @@ test("deleting a chat removes it and stops its tool", async ({ page, native }) =
 });
 
 test("Insert puts the answer at the cursor of the note", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   native.aiReplies.push(answer("Added line."));
 
@@ -233,7 +217,7 @@ const A = "a".repeat(40);
 const B = "b".repeat(40);
 
 test("each turn saves the open note, then a checkpoint, then sends the prompt", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   native.checkpoints = [A];
   const panel = await openPanel(page);
   await page.locator(".ProseMirror").getByText("Ship the panel.").click();
@@ -253,7 +237,7 @@ test("each turn saves the open note, then a checkpoint, then sends the prompt", 
 });
 
 test("Restore asks first, saves a checkpoint for Undo, and Undo restores it", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   native.checkpoints = [A, B];
   native.changedFiles = [
     { path: "plan.md", status: "modified", added: 1, removed: 1 },
@@ -278,7 +262,7 @@ test("Restore asks first, saves a checkpoint for Undo, and Undo restores it", as
 });
 
 test("a failed checkpoint shows an error, and the turn runs without Restore", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   native.checkpointError = "disk full";
   const panel = await openPanel(page);
   native.aiReplies.push(answer("Still here."));
@@ -291,7 +275,7 @@ test("a failed checkpoint shows an error, and the turn runs without Restore", as
 });
 
 test("the changed files since the chat started show with their diff", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   native.checkpoints = [A];
   native.changedFiles = [{ path: "plan.md", status: "modified", added: 1, removed: 1 }];
   native.diffText = "diff --git a/plan.md b/plan.md\n--- a/plan.md\n+++ b/plan.md\n@@ -1 +1 @@\n-Ship the panel.\n+Ship it now.\n";
@@ -310,7 +294,7 @@ test("the changed files since the chat started show with their diff", async ({ p
 });
 
 test("tools may change files only with a checkpoint, and tool calls show as lines", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   native.checkpoints = [A];
   const panel = await openPanel(page);
   native.aiReplies.push(
@@ -344,7 +328,7 @@ test("tools may change files only with a checkpoint, and tool calls show as line
 });
 
 test("without checkpoints there is no restore and no changed files", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   const panel = await openPanel(page);
   native.aiReplies.push(answer("Plain."));
   await panel.getByRole("combobox", { name: "Message" }).fill("Hi");
@@ -356,7 +340,7 @@ test("without checkpoints there is no restore and no changed files", async ({ pa
 });
 
 test("stored chats are listed after a reload and open with their messages", async ({ page, native }) => {
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   let panel = await openPanel(page);
   native.aiReplies.push(answer("Stored answer."));
   await panel.getByRole("combobox", { name: "Message" }).fill("Remember this");
@@ -485,7 +469,7 @@ test("an untitled file waits with Save until the AI answer ends", async ({ page,
 
 test("the chat sees an open Outline document, and its answer can replace it", async ({ page, native }) => {
   native.outline = { title: "Roadmap", text: "Ship the outline panel." };
-  await openLibrary(page, native);
+  await native.openLibrary(page);
   await page.getByText("Team", { exact: true }).click();
   await page.getByText("Handbook").click();
   await page.getByText("Roadmap").click();

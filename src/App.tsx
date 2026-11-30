@@ -88,12 +88,13 @@ function AppContent() {
   const connectionKind = activeConnectionDocument
     ? connections.find((c) => c.id === activeConnectionDocument.connId)?.kind
     : undefined;
+  const isConnectionDocument = !!activeConnectionDocument;
   const activeNote = useMemo(() => {
     if (!activeNoteId) return null;
-    if (!connectionKind) return { id: activeNoteId, title: activeNoteTitle };
-    const source = getConnector(connectionKind)?.label ?? connectionKind;
+    if (!isConnectionDocument) return { id: activeNoteId, title: activeNoteTitle };
+    const source = connectionKind && getConnector(connectionKind)?.label;
     return { id: activeNoteId, title: activeNoteTitle, path: "", source };
-  }, [activeNoteId, activeNoteTitle, connectionKind]);
+  }, [activeNoteId, activeNoteTitle, isConnectionDocument, connectionKind]);
 
   const handleEditorReady = useCallback((instance: TiptapEditor | null) => {
     editorRef.current = instance;

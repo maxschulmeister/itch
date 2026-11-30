@@ -152,6 +152,23 @@ describe("chat model adapter", () => {
     expect(chat.isRunning()).toBe(false);
   });
 
+  it("counts a turn as running from its start, also while it waits for the settings", async () => {
+    let loaded!: () => void;
+    const settings = new Promise<void>((resolve) => (loaded = resolve));
+    const chat = createChatAdapter({
+      getSettings: () => settings.then(() => ({ provider: "pi" as const, model: "", thinking: "" })),
+      readContext: () => Promise.resolve({ notes: [] }),
+    });
+    const out = chat.run(options([message("u1", "user", "Hi")], "a1")) as AsyncGenerator<ChatModelRunResult>;
+    const first = out.next();
+    await Promise.resolve();
+    expect(chat.isRunning()).toBe(true);
+    loaded();
+    await first;
+    await drain(out);
+    expect(chat.isRunning()).toBe(false);
+  });
+
   it("stops the tool when the run is cancelled, and replays the branch next time", async () => {
     const senders = holdRuns();
     const controller = new AbortController();

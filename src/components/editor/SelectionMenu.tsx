@@ -181,7 +181,9 @@ const listItemType = (editor: TiptapEditor) =>
 
 /**
  * The selection menu shows only for text that the user can edit: a text
- * selection, or all of the note (Cmd+A makes an `AllSelection`).
+ * selection, or all of the note (Cmd+A makes an `AllSelection`). For all of
+ * the note the code check below does not apply: its ends are the document,
+ * so a note with frontmatter or code still gets the menu.
  */
 function hasEditableTextSelection(
   editor: TiptapEditor,

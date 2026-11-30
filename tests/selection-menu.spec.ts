@@ -1,5 +1,5 @@
 import { test as base, expect } from "@playwright/test";
-import { Native } from "./native";
+import { Native, answer } from "./native";
 
 const test = base.extend<{ native: Native }>({
   native: async ({}, use) => {
@@ -10,12 +10,8 @@ const test = base.extend<{ native: Native }>({
 });
 
 test("the selection menu shows for a keyboard selection, also for Select All", async ({ page, native }) => {
-  native.notesFolder = "/tmp/notes";
-  native.notes = { plan: "# Plan\n\nShip the panel." };
-  await native.open(page, "/", "main");
-  await page.getByText("Ship the panel.").click();
+  await native.openLibrary(page);
   const editor = page.locator(".ProseMirror");
-  await expect(editor).toContainText("Ship the panel.");
   const menu = page.getByRole("toolbar", { name: "Selection menu" });
 
   await editor.getByText("Ship the panel.").click();
@@ -24,12 +20,12 @@ test("the selection menu shows for a keyboard selection, also for Select All", a
   await expect(menu).toBeVisible();
 
   // Improve works on all of the note.
-  native.aiReplies.push([
-    { type: "delta", text: "Ship the panel now." },
-    { type: "done", text: "Ship the panel now.", aborted: false },
-  ]);
+  native.aiReplies.push(answer("Ship the panel now."));
   await menu.getByRole("button", { name: "Improve" }).first().click();
   await page.getByRole("menuitem", { name: "Fix spelling & grammar" }).click();
   await expect.poll(() => native.aiPrompts.length).toBe(1);
-  expect(JSON.stringify(native.aiPrompts[0].request)).toContain("Ship the panel.");
+  // All of the note: the heading too.
+  const request = JSON.stringify(native.aiPrompts[0].request);
+  expect(request).toContain("# Plan");
+  expect(request).toContain("Ship the panel.");
 });

@@ -1,4 +1,4 @@
-import type { ChatModelAdapter, ChatModelRunResult } from "@assistant-ui/react";
+import type { ChatModelAdapter, ChatModelRunOptions, ChatModelRunResult } from "@assistant-ui/react";
 import type { ReadonlyJSONValue } from "assistant-stream/utils";
 import {
   abortAi,
@@ -107,6 +107,8 @@ export function createChatAdapter({
   tools?: boolean;
 }): ChatAdapter {
   const sessions = new Map<string, Session>();
+  /** The turns that run now, in all chats. */
+  let runs = 0;
 
   // The backend sends no event for the open run of a closed session.
   const close = (threadId: string) => {
@@ -117,156 +119,168 @@ export function createChatAdapter({
     void closeAiSession(session.id);
   };
 
+  /** One turn of a chat. */
+  async function* turn({
+    messages,
+    abortSignal,
+    unstable_threadId,
+    unstable_assistantMessageId,
+  }: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void> {
+    const { provider, model, thinking } = await getSettings();
+    if (abortSignal.aborted) return;
+    if (!provider) throw new Error(NO_AI_TOOL);
+    const threadId = unstable_threadId ?? "";
+    // One running tool per panel: other chats start again when used.
+    for (const other of [...sessions.keys()]) {
+      if (other !== threadId) close(other);
+    }
+
+    // Save the open note and a checkpoint before the context is read: the
+    // save can rename the note.
+    const checkpoint = (await beforeTurn?.()) ?? null;
+    if (abortSignal.aborted) return;
+    const metadata = checkpoint ? { custom: { checkpoint } } : undefined;
+    // The answer gets its checkpoint at once, also when it ends early.
+    if (metadata) yield { metadata, content: [] };
+    // Changes to files only with a checkpoint to restore them.
+    const tools = withTools ? (checkpoint ? "write" : "read") : undefined;
+
+    const ids = messages.map((message) => message.id);
+    const continues = continuesSession(sessions.get(threadId), provider, tools, ids);
+    if (!continues) close(threadId);
+
+    const last = messages[messages.length - 1];
+    const instruction = buildChatPrompt({
+      history: continues
+        ? []
+        : messages.slice(0, -1).map((message) => ({
+            role: message.role === "user" ? "user" : "assistant",
+            text: messageText(message),
+          })),
+      message: last ? messageText(last) : "",
+      ...(await readContext()),
+    });
+    if (abortSignal.aborted) return;
+
+    const session: Session = sessions.get(threadId) ?? {
+      id: `chat-${crypto.randomUUID()}`,
+      provider,
+      tools,
+      seen: [],
+    };
+    sessions.set(threadId, session);
+    const queue = eventQueue();
+    session.endRun = () => queue.push({ type: "done", text: "", aborted: true });
+    // The backend ends a stopped run with an aborted `done`. A stop that
+    // comes before the backend has the session finds no run: end it here.
+    const stop = () =>
+      void abortAi(session.id).then(
+        () => queue.push({ type: "done", text: "", aborted: true }),
+        queue.fail,
+      );
+    abortSignal.addEventListener("abort", stop);
+    promptAi(
+      provider,
+      session.id,
+      {
+        instruction,
+        kind: "chat",
+        tools,
+        model: model || undefined,
+        thinking: thinking || undefined,
+      },
+      queue.push,
+    ).catch(queue.fail);
+
+    // The parts in the order of the events. A part only once it has
+    // content: an empty last part would end the streaming state of the
+    // part before it.
+    let parts: Part[] = [];
+    const addText = (type: "text" | "reasoning", text: string) => {
+      if (!text) return;
+      const last = parts[parts.length - 1];
+      parts =
+        last?.type === type
+          ? [...parts.slice(0, -1), { type, text: last.text + text }]
+          : [...parts, { type, text }];
+    };
+    const isCall = (id: string) => (part: Part) => part.type === "tool-call" && part.toolCallId === id;
+    let answered = false;
+    const result = (): ChatModelRunResult => ({ metadata, content: parts });
+    try {
+      for (;;) {
+        const event = await queue.next();
+        if (event.type === "error") throw new Error(event.message);
+        if (event.type === "done") {
+          // The streamed text is the answer: with tools, the final text of
+          // some tools is only their last message. The final text counts
+          // only when nothing was streamed.
+          if (!parts.some((part) => part.type === "text")) addText("text", event.text);
+          answered = !event.aborted && !abortSignal.aborted;
+          // A run that `close` ended shows as stopped, like a Stop.
+          yield event.aborted && !abortSignal.aborted
+            ? { ...result(), status: { type: "incomplete", reason: "cancelled" } }
+            : result();
+          return;
+        }
+        const before = parts;
+        if (event.type === "toolCall") {
+          const args = isObject(event.input) ? event.input : {};
+          // A tool can send a call again, with its input: update it. A
+          // call again without a name keeps the name.
+          const old = parts.find(isCall(event.id));
+          const call = {
+            type: "tool-call" as const,
+            toolCallId: event.id,
+            toolName: event.name || (old?.type === "tool-call" ? old.toolName : "tool"),
+            args,
+            argsText: JSON.stringify(args),
+          };
+          if (!old) {
+            parts = [...parts, call];
+          } else if (old.type === "tool-call" && (old.toolName !== call.toolName || old.argsText !== call.argsText)) {
+            parts = parts.map((part) => (isCall(event.id)(part) ? { ...part, ...call } : part));
+          }
+        } else if (event.type === "toolResult") {
+          if (parts.some(isCall(event.id))) {
+            parts = parts.map((part) =>
+              isCall(event.id)(part) ? { ...part, result: event.output, isError: event.isError } : part,
+            );
+          }
+        } else {
+          addText(event.type === "delta" ? "text" : "reasoning", event.text);
+        }
+        // Nothing new, nothing to show.
+        if (parts !== before) yield result();
+      }
+    } finally {
+      abortSignal.removeEventListener("abort", stop);
+      session.endRun = undefined;
+      if (answered) {
+        session.seen = [...ids, unstable_assistantMessageId ?? ""];
+      } else if (sessions.get(threadId) === session) {
+        // Stopped, failed, or left early: the tool may not have the
+        // whole turn. The next turn starts again with the transcript.
+        close(threadId);
+      }
+    }
+  }
+
   return {
     close,
     closeAll() {
       for (const threadId of [...sessions.keys()]) close(threadId);
     },
-    isRunning: () => [...sessions.values()].some((session) => session.endRun),
+    isRunning: () => runs > 0,
 
-    async *run({
-      messages,
-      abortSignal,
-      unstable_threadId,
-      unstable_assistantMessageId,
-    }) {
-      const { provider, model, thinking } = await getSettings();
-      if (abortSignal.aborted) return;
-      if (!provider) throw new Error(NO_AI_TOOL);
-      const threadId = unstable_threadId ?? "";
-      // One running tool per panel: other chats start again when used.
-      for (const other of [...sessions.keys()]) {
-        if (other !== threadId) close(other);
-      }
-
-      // Save the open note and a checkpoint before the context is read: the
-      // save can rename the note.
-      const checkpoint = (await beforeTurn?.()) ?? null;
-      if (abortSignal.aborted) return;
-      const metadata = checkpoint ? { custom: { checkpoint } } : undefined;
-      // The answer gets its checkpoint at once, also when it ends early.
-      if (metadata) yield { metadata, content: [] };
-      // Changes to files only with a checkpoint to restore them.
-      const tools = withTools ? (checkpoint ? "write" : "read") : undefined;
-
-      const ids = messages.map((message) => message.id);
-      const continues = continuesSession(sessions.get(threadId), provider, tools, ids);
-      if (!continues) close(threadId);
-
-      const last = messages[messages.length - 1];
-      const instruction = buildChatPrompt({
-        history: continues
-          ? []
-          : messages.slice(0, -1).map((message) => ({
-              role: message.role === "user" ? "user" : "assistant",
-              text: messageText(message),
-            })),
-        message: last ? messageText(last) : "",
-        ...(await readContext()),
-      });
-      if (abortSignal.aborted) return;
-
-      const session: Session = sessions.get(threadId) ?? {
-        id: `chat-${crypto.randomUUID()}`,
-        provider,
-        tools,
-        seen: [],
-      };
-      sessions.set(threadId, session);
-      const queue = eventQueue();
-      session.endRun = () => queue.push({ type: "done", text: "", aborted: true });
-      // The backend ends a stopped run with an aborted `done`. A stop that
-      // comes before the backend has the session finds no run: end it here.
-      const stop = () =>
-        void abortAi(session.id).then(
-          () => queue.push({ type: "done", text: "", aborted: true }),
-          queue.fail,
-        );
-      abortSignal.addEventListener("abort", stop);
-      promptAi(
-        provider,
-        session.id,
-        {
-          instruction,
-          kind: "chat",
-          tools,
-          model: model || undefined,
-          thinking: thinking || undefined,
-        },
-        queue.push,
-      ).catch(queue.fail);
-
-      // The parts in the order of the events. A part only once it has
-      // content: an empty last part would end the streaming state of the
-      // part before it.
-      let parts: Part[] = [];
-      const addText = (type: "text" | "reasoning", text: string) => {
-        if (!text) return;
-        const last = parts[parts.length - 1];
-        parts =
-          last?.type === type
-            ? [...parts.slice(0, -1), { type, text: last.text + text }]
-            : [...parts, { type, text }];
-      };
-      const isCall = (id: string) => (part: Part) => part.type === "tool-call" && part.toolCallId === id;
-      let answered = false;
-      const result = (): ChatModelRunResult => ({ metadata, content: parts });
+    async *run(options) {
+      // Counted from the start: a turn first waits for the settings and the
+      // context, before the tool runs.
+      runs += 1;
       try {
-        for (;;) {
-          const event = await queue.next();
-          if (event.type === "error") throw new Error(event.message);
-          if (event.type === "done") {
-            // The streamed text is the answer: with tools, the final text of
-            // some tools is only their last message. The final text counts
-            // only when nothing was streamed.
-            if (!parts.some((part) => part.type === "text")) addText("text", event.text);
-            answered = !event.aborted && !abortSignal.aborted;
-            // A run that `close` ended shows as stopped, like a Stop.
-            yield event.aborted && !abortSignal.aborted
-              ? { ...result(), status: { type: "incomplete", reason: "cancelled" } }
-              : result();
-            return;
-          }
-          const before = parts;
-          if (event.type === "toolCall") {
-            const args = isObject(event.input) ? event.input : {};
-            // A tool can send a call again, with its input: update it. A
-            // call again without a name keeps the name.
-            const old = parts.find(isCall(event.id));
-            const call = {
-              type: "tool-call" as const,
-              toolCallId: event.id,
-              toolName: event.name || (old?.type === "tool-call" ? old.toolName : "tool"),
-              args,
-              argsText: JSON.stringify(args),
-            };
-            if (!old) {
-              parts = [...parts, call];
-            } else if (old.type === "tool-call" && (old.toolName !== call.toolName || old.argsText !== call.argsText)) {
-              parts = parts.map((part) => (isCall(event.id)(part) ? { ...part, ...call } : part));
-            }
-          } else if (event.type === "toolResult") {
-            if (parts.some(isCall(event.id))) {
-              parts = parts.map((part) =>
-                isCall(event.id)(part) ? { ...part, result: event.output, isError: event.isError } : part,
-              );
-            }
-          } else {
-            addText(event.type === "delta" ? "text" : "reasoning", event.text);
-          }
-          // Nothing new, nothing to show.
-          if (parts !== before) yield result();
-        }
+        yield* turn(options);
       } finally {
-        abortSignal.removeEventListener("abort", stop);
-        session.endRun = undefined;
-        if (answered) {
-          session.seen = [...ids, unstable_assistantMessageId ?? ""];
-        } else if (sessions.get(threadId) === session) {
-          // Stopped, failed, or left early: the tool may not have the
-          // whole turn. The next turn starts again with the transcript.
-          close(threadId);
-        }
+        runs -= 1;
       }
     },
   };

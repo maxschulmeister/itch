@@ -19,6 +19,13 @@ export interface PanelNote {
   source?: string;
 }
 
+/**
+ * True for a document outside the notes folder: a file window or a
+ * connection document. It is only in its editor, and the AI tools cannot
+ * change it.
+ */
+export const isOutsideNotesFolder = (note: PanelNote) => note.path !== undefined;
+
 export interface ChatContextState {
   /** The open note. It follows the editor. */
   activeNote: PanelNote | null;
@@ -107,7 +114,7 @@ export function useChatContext(
     const note = state.includeActiveNote ? state.activeNote : null;
     const notes: ChatNote[] = [];
     // A file outside the notes folder is only in its editor.
-    if (note && (editorReady || note.path === undefined)) {
+    if (note && (editorReady || !isOutsideNotesFolder(note))) {
       notes.push({
         title: note.title,
         path: note.path ?? notePath(note.id),

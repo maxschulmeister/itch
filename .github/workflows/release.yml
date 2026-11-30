@@ -59,6 +59,8 @@ jobs:
       # Tauri imports APPLE_CERTIFICATE when the variable is set, also when it
       # is empty. So the signing variables reach the build only when the
       # secrets exist; else the app gets an ad-hoc signature ("-").
+      # GITHUB_ENV gives them to all later steps of this job; the logs still
+      # mask them.
       - name: Choose the macOS signing
         if: matrix.platform == 'macos-latest'
         env:
@@ -72,7 +74,9 @@ jobs:
           if [ -n "$APPLE_CERTIFICATE" ]; then
             for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
               APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-              echo "$name=${!name}" >> "$GITHUB_ENV"
+              # The delimiter form also keeps a value with line breaks.
+              delimiter="EOF_$(openssl rand -hex 8)"
+              { echo "$name<<$delimiter"; printf '%s\n' "${!name}"; echo "$delimiter"; } >> "$GITHUB_ENV"
             done
           else
             echo "No Apple signing secrets: ad-hoc signature, no notarization."
