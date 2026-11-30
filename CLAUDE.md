@@ -40,5 +40,5 @@ Runs on every push to `main` and on PRs. Validates frontend build (`tsc` + Vite)
 
 1. Bump version in `package.json` and `src-tauri/tauri.conf.json`
 2. Commit to `main`, then tag and push: `git tag v0.5.0 && git push origin v0.5.0`
-3. The release workflow builds all platforms and creates a draft GitHub release
-4. Review, edit notes, and publish
+3. The release workflow builds all platforms and creates a draft GitHub release. It signs the update files with the `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` secrets (the pubkey is in `src-tauri/tauri.conf.json`)
+4. Review, edit notes, and publish. Installed apps get the update only after you publish: the update feed is `latest.json` of the latest published release
