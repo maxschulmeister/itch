@@ -9,8 +9,8 @@ on:
 permissions:
   contents: write
 
-# The actions are pinned to commits: the job hands Apple signing secrets to
-# later steps (see "Choose the macOS signing"). Update a pin on purpose.
+# The actions are pinned to commits: the jobs get signing secrets (Apple, see
+# "Choose the macOS signing", and the update key). Update a pin on purpose.
 jobs:
   build-and-release:
     strategy:
@@ -90,30 +90,50 @@ jobs:
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Signs the update files. The app accepts only updates signed with
+          # this key (the pubkey in tauri.conf.json).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: "Itch v__VERSION__"
           releaseBody: "See the release page for full details. Download the app for your platform below."
           releaseDraft: true
           prerelease: false
+          # The update feed: latest.json in the release. Windows updates use
+          # the NSIS installer.
+          updaterJsonPreferNsis: true
           args: ${{ matrix.args }}
 
   # The deb ships as "itch", a short name that can collide with unrelated
   # distro packages (see upstream #119). Repack it as "itch-notes" after all
-  # platform builds finish.
+  # platform builds finish, sign it again, and point the update feed at the
+  # new file. Runs last so the latest.json change can't race the matrix jobs.
   rename-deb-package:
     needs: build-and-release
     runs-on: ubuntu-22.04
 
     steps:
-      # Don't persist the git token: the gh steps below only use env vars
+      # Don't persist the git token: npm ci runs lifecycle scripts, and the
+      # gh/signer steps below only use env vars
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
       - name: Repack deb as itch-notes and update release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           version=$(jq -r .version package.json)
@@ -123,14 +143,27 @@ jobs:
           work=$(mktemp -d)
 
           gh release download "$tag" --pattern "$old_deb" --dir "$work"
+          gh release download "$tag" --pattern latest.json --dir "$work"
 
           # Replaces (without Conflicts) lets dpkg take over the files of an
-          # installed old-name "itch" deb.
+          # installed old-name "itch" deb, also in an in-app update.
           dpkg-deb -R "$work/$old_deb" "$work/pkg"
           sed -i 's/^Package: itch$/Package: itch-notes/' "$work/pkg/DEBIAN/control"
           grep -q '^Package: itch-notes$' "$work/pkg/DEBIAN/control"
           echo "Replaces: itch" >> "$work/pkg/DEBIAN/control"
           dpkg-deb -b --root-owner-group "$work/pkg" "$work/$new_deb"
 
-          gh release upload "$tag" "$work/$new_deb" --clobber
+          # Sign the repacked deb and change its entry in the update feed.
+          # The signer CLI reads the key and the password from the env vars.
+          npm run tauri -- signer sign "$work/$new_deb"
+          jq --arg sig "$(cat "$work/${new_deb}.sig")" \
+             --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${new_deb}" \
+             '.platforms["linux-x86_64-deb"].url = $url
+              | .platforms["linux-x86_64-deb"].signature = $sig' \
+             "$work/latest.json" > "$work/latest.json.new"
+          mv "$work/latest.json.new" "$work/latest.json"
+
+          gh release upload "$tag" "$work/$new_deb" "$work/${new_deb}.sig" --clobber
+          gh release upload "$tag" "$work/latest.json" --clobber
           gh release delete-asset "$tag" "$old_deb" -y
+          gh release delete-asset "$tag" "${old_deb}.sig" -y
