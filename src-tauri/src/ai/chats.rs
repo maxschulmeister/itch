@@ -1,7 +1,9 @@
 //! Chats of the AI panel, stored per notes folder outside the folder:
 //! `{app_data}/chats/{folder-key}/{chat-id}/chat.json` (metadata) and
 //! `messages.json` (assistant-ui message items, opaque to Itch). The chats
-//! of a file window are in `{app_data}/file-chats/{file-key}`.
+//! of a file window are in `{app_data}/file-chats/{file-key}`, the chats of
+//! a library without a notes folder (connection documents only) in
+//! `{app_data}/library-chats`.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -207,6 +209,22 @@ pub(crate) fn file_chats_dir(app_data: &Path, file: &str) -> PathBuf {
         .join(crate::storage::folder_key_of(file))
 }
 
+/// The chats folder of `file`, else of the notes folder, else of the library
+/// without a notes folder.
+pub(crate) fn chats_dir(
+    app_data: &Path,
+    file: Option<&str>,
+    notes_folder: Option<&str>,
+) -> PathBuf {
+    match (file, notes_folder) {
+        (Some(file), _) => file_chats_dir(app_data, file),
+        (None, Some(folder)) => app_data
+            .join("chats")
+            .join(crate::storage::folder_key_of(folder)),
+        (None, None) => app_data.join("library-chats"),
+    }
+}
+
 /// Moves the chats in `from` to `to`, for example when an untitled file is
 /// saved. The chats in `to` stay.
 pub(crate) fn move_chats(from: &Path, to: &Path) -> Result<(), String> {
@@ -236,21 +254,30 @@ pub(crate) fn delete_chats(dir: &Path) -> Result<(), String> {
     remove_dir(dir, "Could not delete the chats")
 }
 
-/// Runs `f` on the chats folder of `file`, else of the open notes folder,
-/// in a blocking thread.
+/// Runs `f` on the chats folder (`chats_dir`) of `file` or the open notes
+/// folder, in a blocking thread.
 async fn with_chats<T: Send + 'static>(
     app_state: State<'_, AppState>,
     file: Option<String>,
     f: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let Some(file) = file else {
-        return super::with_folder_data(&app_state, "chats", move |dir, _| f(dir)).await;
-    };
     let app_data = app_state.app_data_dir.clone();
+    let notes_folder = app_state
+        .app_config
+        .read()
+        .expect("app_config read lock")
+        .notes_folder
+        .clone();
     // The key canonicalizes the path: file system work, as `f`.
-    tauri::async_runtime::spawn_blocking(move || f(&file_chats_dir(&app_data, &file)))
-        .await
-        .map_err(|e| format!("The AI chat storage failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        f(&chats_dir(
+            &app_data,
+            file.as_deref(),
+            notes_folder.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| format!("The AI chat storage failed: {e}"))?
 }
 
 #[tauri::command]
@@ -363,6 +390,25 @@ mod tests {
         assert!(a.starts_with("/data/file-chats"));
         assert_ne!(a, file_chats_dir(app_data, "/files/b.md"));
         assert_eq!(a, file_chats_dir(app_data, "/files/a.md"));
+    }
+
+    #[test]
+    fn without_a_file_and_a_notes_folder_the_library_has_its_own_chats() {
+        let app_data = Path::new("/data");
+        let library = chats_dir(app_data, None, None);
+        assert!(library.starts_with("/data"));
+        assert_ne!(library, chats_dir(app_data, None, Some("/notes")));
+        assert_ne!(library, chats_dir(app_data, Some("/files/a.md"), None));
+        assert_eq!(
+            chats_dir(app_data, None, Some("/notes")),
+            app_data
+                .join("chats")
+                .join(crate::storage::folder_key_of("/notes"))
+        );
+        assert_eq!(
+            chats_dir(app_data, Some("/files/a.md"), Some("/notes")),
+            file_chats_dir(app_data, "/files/a.md")
+        );
     }
 
     #[test]

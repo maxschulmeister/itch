@@ -491,3 +491,32 @@ test("the chat sees an open Outline document, and its answer can replace it", as
   await expect(editor).toContainText("Ship it in May.");
   await expect(editor).not.toContainText("Ship the outline panel.");
 });
+
+test("without a notes folder, the chat sees an open Outline document, without tools", async ({ page, native }) => {
+  native.outline = { title: "Roadmap", text: "Ship the outline panel." };
+  await native.open(page, "/", "main");
+  await page.getByText("Team", { exact: true }).click();
+  await page.getByText("Handbook").click();
+  await page.getByText("Roadmap").click();
+  const editor = page.locator(".ProseMirror");
+  await expect(editor).toContainText("Ship the outline panel.");
+  await page.getByRole("button", { name: /^Ask AI/ }).click();
+  const panel = page.getByRole("complementary", { name: "AI chat" });
+  // No notes to mention.
+  const input = panel.getByRole("textbox", { name: "Message" });
+  await expect(panel.getByRole("button", { name: "Do not send Roadmap" })).toBeVisible();
+  native.aiReplies.push(answer("Ship it in May."));
+
+  await input.fill("Make it concrete");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Ship it in May.")).toBeVisible();
+  const { request } = native.aiPrompts[0];
+  expect(request.instruction).toContain('<note title="Roadmap" source="Outline">');
+  // No folder for the AI tools and the checkpoints.
+  expect(request.tools ?? null).toBeNull();
+  expect(native.count("ai_checkpoint_create")).toBe(0);
+  await expect.poll(() => native.chats.get("chat1")?.messages.length).toBe(2);
+
+  await panel.getByRole("button", { name: "Replace the whole document" }).click();
+  await expect(editor).toContainText("Ship it in May.");
+});

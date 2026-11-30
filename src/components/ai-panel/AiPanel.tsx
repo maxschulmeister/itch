@@ -54,10 +54,7 @@ export const AiPanel = memo(function AiPanel({
           onClose={onClose}
         />
       ) : (
-        <>
-          <PanelHeader onClose={onClose} />
-          <p className="p-4 text-sm text-text-muted">Open a notes folder to use chats.</p>
-        </>
+        <LibraryChatPanel editor={editor} activeNote={activeNote} onClose={onClose} />
       )}
     </PanelFrame>
   );
@@ -133,7 +130,10 @@ function PanelFrame({ hidden, children }: { hidden: boolean; children: React.Rea
   );
 }
 
-/** The chats of the notes folder. */
+/**
+ * The chats of the notes folder, or of the library without a notes folder:
+ * the backend chooses by the open notes folder.
+ */
 const FOLDER_CHATS = chatStore();
 
 /**
@@ -226,6 +226,40 @@ function FolderChatPanel({
         <SelectionLabelContext.Provider value={selectionLabel}>
           <PanelBody scope="folder" onClose={onClose} />
           {restoreDialog}
+        </SelectionLabelContext.Provider>
+      </PanelContext.Provider>
+    </AssistantRuntimeProvider>
+  );
+}
+
+/**
+ * The chats of a library without a notes folder, about its connection
+ * documents. No tools and no checkpoints: they need a notes folder.
+ */
+function LibraryChatPanel({
+  editor,
+  activeNote,
+  onClose,
+}: {
+  editor: TiptapEditor | null;
+  activeNote: PanelNote | null;
+  onClose: () => void;
+}) {
+  const { chatModel, context, selectionLabel, runtime } = useChatSetup(editor, activeNote, {
+    storeKey: "library",
+    store: FOLDER_CHATS,
+    tools: false,
+  });
+  const value = useMemo(
+    () => ({ scope: "library" as const, editor, chatModel, context, restore: null }),
+    [editor, chatModel, context],
+  );
+
+  return (
+    <AssistantRuntimeProvider runtime={runtime}>
+      <PanelContext.Provider value={value}>
+        <SelectionLabelContext.Provider value={selectionLabel}>
+          <PanelBody scope="library" onClose={onClose} />
         </SelectionLabelContext.Provider>
       </PanelContext.Provider>
     </AssistantRuntimeProvider>

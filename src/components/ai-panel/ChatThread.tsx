@@ -52,7 +52,9 @@ export function ChatThread({ scope }: { scope: PanelScope }) {
           <p className="m-auto max-w-56 text-center text-sm text-text-muted">
             {scope === "folder"
               ? "Ask about the open note, a selection, or other notes and folders with [[."
-              : "Ask about this file or a selection."}
+              : scope === "file"
+                ? "Ask about this file or a selection."
+                : "Ask about the open document or a selection."}
           </p>
         </AuiIf>
         <div className="flex flex-col gap-4 pb-4">
@@ -551,7 +553,7 @@ function ContextBadges() {
             onClick={() => context.setIncludeActiveNote(true)}
             className="rounded-md border border-dashed border-border px-2 text-xs text-text-muted hover:text-text cursor-pointer"
           >
-            {scope === "folder" ? "+ Open note" : "+ This file"}
+            {scope === "folder" ? "+ Open note" : scope === "file" ? "+ This file" : "+ Open document"}
           </button>
         ))}
       {selectionLabel && (

@@ -7,8 +7,10 @@ import type { ChatModel } from "./useChatModel";
 /**
  * `folder`: the notes folder, with its chats, checkpoints, tools and
  * mentions. `file`: a file window, with the chats about its file.
+ * `library`: a library without a notes folder (connection documents only),
+ * with its chats, without tools.
  */
-export type PanelScope = "folder" | "file";
+export type PanelScope = "folder" | "file" | "library";
 
 export interface PanelContextValue {
   scope: PanelScope;
