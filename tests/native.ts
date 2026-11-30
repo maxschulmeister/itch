@@ -53,6 +53,8 @@ export class Native {
    * when the backend shows the window: the first frame that the user sees.
    */
   shows: { background: number[]; pixel: Buffer }[] = [];
+  /** An Outline connection with one document, when set. */
+  outline: { title: string; text: string } | null = null;
   /**
    * The chats of the AI panel, by id, like the backend chat storage. `file`:
    * the file of a file window chat, else null (the notes folder).
@@ -214,8 +216,27 @@ export class Native {
         // No recent files: the start screen shows its empty state.
         return [];
       case "connections_list":
-        // No connections: the library is the notes folder only.
-        return [];
+        // Without `outline`: no connections, the library is the notes folder only.
+        return this.outline ? [{ id: "conn1", kind: "outline", name: "Team", baseUrl: "https://outline.test" }] : [];
+      case "connection_request": {
+        // A small Outline server: one collection with one document.
+        const doc = this.outline;
+        const data: Record<string, unknown> = {
+          "/api/collections.list": [{ id: "col1", name: "Handbook", index: "a" }],
+          "/api/collections.documents": [{ id: "doc1", title: doc?.title, children: [] }],
+          "/api/documents.info": {
+            id: "doc1",
+            title: doc?.title,
+            text: doc?.text,
+            revision: 1,
+            updatedAt: "2026-01-01T00:00:00Z",
+            collectionId: "col1",
+            parentDocumentId: null,
+            url: "/doc/doc1",
+          },
+        };
+        return { status: 200, body: { data: data[args.path] ?? {} }, retryAfter: null };
+      }
       case "get_default_ignored_patterns":
         return ["node_modules", ".git"];
       case "plugin:dialog|save":

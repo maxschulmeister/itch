@@ -53,6 +53,8 @@ export interface ChatTurn {
 export interface ChatNote {
   title: string;
   path: string;
+  /** Where a note outside the notes folder lives, for example "Outline". */
+  source?: string;
   content: string;
 }
 
@@ -94,9 +96,10 @@ export function buildChatPrompt({
     );
   }
   for (const note of notes) {
-    // An unsaved file has no path that means something.
+    // An unsaved file or a connection document has no path that means something.
     const path = note.path ? ` path="${attribute(note.path)}"` : "";
-    parts.push(`<note title="${attribute(note.title)}"${path}>\n${shorten(note.content)}\n</note>`);
+    const source = note.source ? ` source="${attribute(note.source)}"` : "";
+    parts.push(`<note title="${attribute(note.title)}"${path}${source}>\n${shorten(note.content)}\n</note>`);
   }
   // Only the paths: the agent reads the notes with its tools.
   if (folders.length > 0) {

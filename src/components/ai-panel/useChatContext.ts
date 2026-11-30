@@ -12,9 +12,11 @@ export interface PanelNote {
   title: string;
   /**
    * The file path, for a file outside the notes folder (empty for an unsaved
-   * file). Else the id with `.md`.
+   * file or a connection document). Else the id with `.md`.
    */
   path?: string;
+  /** Where a document outside the notes folder lives, for example "Outline". */
+  source?: string;
 }
 
 export interface ChatContextState {
@@ -109,6 +111,7 @@ export function useChatContext(
       notes.push({
         title: note.title,
         path: note.path ?? notePath(note.id),
+        source: note.source,
         content: editorReady
           ? documentMarkdown(editorReady)
           : (await readNote(note.id)).content,

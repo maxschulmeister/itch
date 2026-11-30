@@ -404,8 +404,8 @@ test("the file window has the chat too: about its file, without tools", async ({
   expect(request.instruction).toContain(FILE_TEXT);
   expect(native.count("ai_checkpoint_create")).toBe(0);
 
-  // Without a selection, the answer can replace the whole file text; Cmd+Z undoes it.
-  await panel.getByRole("button", { name: "Replace the whole file" }).click();
+  // Without a selection, the answer can replace the whole document; Cmd+Z undoes it.
+  await panel.getByRole("button", { name: "Replace the whole document" }).click();
   await expect(editor).toContainText("A shorter text.");
   await expect(editor).not.toContainText(FILE_TEXT);
   await expect(editor).toBeFocused();
@@ -416,7 +416,7 @@ test("the file window has the chat too: about its file, without tools", async ({
   await page.keyboard.press("End");
   await page.keyboard.press("Shift+Home");
   await expect(panel.getByRole("button", { name: "Replace the selection" })).toBeEnabled();
-  await expect(panel.getByRole("button", { name: "Replace the whole file" })).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "Replace the whole document" })).toHaveCount(0);
 
   // A new chat keeps the old one in the chat list.
   await panel.getByRole("button", { name: "New chat" }).click();
@@ -450,7 +450,7 @@ test("a selected item without text, such as a rule, is a selection too", async (
   await expect(panel.getByRole("button", { name: "Do not send the selection" })).toBeVisible();
   await expect(panel.getByText("Selected item", { exact: true })).toBeVisible();
   await expect(panel.getByRole("button", { name: "Replace the selection" })).toBeEnabled();
-  await expect(panel.getByRole("button", { name: "Replace the whole file" })).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "Replace the whole document" })).toHaveCount(0);
 
   // The next turn sends the selected item.
   native.aiReplies.push(answer("A rule."));
@@ -481,4 +481,29 @@ test("an untitled file waits with Save until the AI answer ends", async ({ page,
   await expect(panel.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   await page.keyboard.press("ControlOrMeta+S");
   await expect.poll(() => native.count("save_untitled_file")).toBe(1);
+});
+
+test("the chat sees an open Outline document, and its answer can replace it", async ({ page, native }) => {
+  native.outline = { title: "Roadmap", text: "Ship the outline panel." };
+  await openLibrary(page, native);
+  await page.getByText("Team", { exact: true }).click();
+  await page.getByText("Handbook").click();
+  await page.getByText("Roadmap").click();
+  const editor = page.locator(".ProseMirror");
+  await expect(editor).toContainText("Ship the outline panel.");
+  const panel = await openPanel(page);
+  await expect(panel.getByRole("button", { name: "Do not send Roadmap" })).toBeVisible();
+  native.aiReplies.push(answer("Ship it in May."));
+
+  await panel.getByRole("combobox", { name: "Message" }).fill("Make it concrete");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Ship it in May.")).toBeVisible();
+  const { instruction } = native.aiPrompts[0].request;
+  // The editor shows the title of an Outline document as its first heading.
+  expect(instruction).toContain('<note title="Roadmap" source="Outline">\n# Roadmap\n\nShip the outline panel.\n</note>');
+
+  // The agent cannot change an Outline document: the answer can replace it.
+  await panel.getByRole("button", { name: "Replace the whole document" }).click();
+  await expect(editor).toContainText("Ship it in May.");
+  await expect(editor).not.toContainText("Ship the outline panel.");
 });

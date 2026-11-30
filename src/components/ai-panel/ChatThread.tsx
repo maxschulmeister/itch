@@ -268,13 +268,13 @@ function AssistantMessage() {
 }
 
 function AssistantActions() {
-  const { scope, editor, context, restore } = usePanel();
+  const { editor, context, restore } = usePanel();
   const actionBarClass = useActionBarClass();
   const text = useAuiState((s) => messageText(s.message));
   const checkpoint = useAuiState((s) => messageCheckpoint(s.message));
   const [copied, setCopied] = useState(false);
   const running = useAuiState((s) => s.thread.isRunning);
-  const apply = (target: "cursor" | "selection" | "file") => {
+  const apply = (target: "cursor" | "selection" | "document") => {
     if (!editor || editor.isDestroyed || !editor.isEditable || !text.trim()) return;
     const { from, to } = editor.state.selection;
     if (target === "cursor") applyMarkdown(editor, { from: to, to }, text, "insert");
@@ -305,9 +305,11 @@ function AssistantActions() {
       <PanelIconButton label="Insert at the cursor" disabled={!editor || !text} onClick={() => apply("cursor")}>
         <ArrowDownToLineIcon className="w-3.5 h-3.5" />
       </PanelIconButton>
-      {/* In a file window, the answer can replace the whole file: Cmd+Z undoes it. */}
-      {scope === "file" && !context.hasSelection ? (
-        <PanelIconButton label="Replace the whole file" disabled={!editor || !text} onClick={() => apply("file")}>
+      {/* The AI tools cannot change a document outside the notes folder (a
+          file window, a connection document): the answer can replace it.
+          Cmd+Z undoes it. */}
+      {context.activeNote?.path !== undefined && !context.hasSelection ? (
+        <PanelIconButton label="Replace the whole document" disabled={!editor || !text} onClick={() => apply("document")}>
           <ReplaceIcon className="w-3.5 h-3.5" />
         </PanelIconButton>
       ) : (

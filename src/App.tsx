@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { NotesProvider, useNotes } from "./context/NotesContext";
 import { ConnectionsProvider, useConnections } from "./connections/ConnectionsContext";
+import { getConnector } from "./connections/registry";
 import { ThemeProvider, useTheme } from "./context/ThemeContext";
 import { GitProvider } from "./context/GitContext";
 import { TooltipProvider, Toaster } from "./components/ui";
@@ -75,13 +76,24 @@ function AppContent() {
     mounted: aiPanelMounted,
     toggle: toggleAiPanel,
   } = useAiPanelToggle({ remember: true, focusMode, editor });
-  // The note that the AI chat sees: the open note, not a connection document.
-  const activeNoteId = activeConnectionDocument ? undefined : currentNote?.id;
-  const activeNoteTitle = currentNote?.title ?? "";
-  const activeNote = useMemo(
-    () => (activeNoteId ? { id: activeNoteId, title: activeNoteTitle } : null),
-    [activeNoteId, activeNoteTitle],
-  );
+  // The document that the AI chat sees: the open note, or the open
+  // connection document once it has loaded. A connection document is not in
+  // the notes folder: it has no path, and the AI tools cannot change it.
+  const activeNoteId = activeConnectionDocument
+    ? activeConnectionDocument.content !== null
+      ? activeConnectionDocument.key
+      : undefined
+    : currentNote?.id;
+  const activeNoteTitle = (activeConnectionDocument ?? currentNote)?.title ?? "";
+  const connectionKind = activeConnectionDocument
+    ? connections.find((c) => c.id === activeConnectionDocument.connId)?.kind
+    : undefined;
+  const activeNote = useMemo(() => {
+    if (!activeNoteId) return null;
+    if (!connectionKind) return { id: activeNoteId, title: activeNoteTitle };
+    const source = getConnector(connectionKind)?.label ?? connectionKind;
+    return { id: activeNoteId, title: activeNoteTitle, path: "", source };
+  }, [activeNoteId, activeNoteTitle, connectionKind]);
 
   const handleEditorReady = useCallback((instance: TiptapEditor | null) => {
     editorRef.current = instance;
