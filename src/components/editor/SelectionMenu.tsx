@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import type { ChainedCommands, Editor as TiptapEditor } from "@tiptap/core";
-import { TextSelection, type EditorState } from "@tiptap/pm/state";
+import { AllSelection, TextSelection, type EditorState } from "@tiptap/pm/state";
 import { useEditorState } from "@tiptap/react";
 import { BubbleMenu } from "@tiptap/react/menus";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
@@ -179,13 +179,17 @@ const MARKS: Mark[] = [
 const listItemType = (editor: TiptapEditor) =>
   editor.isActive("taskItem") ? "taskItem" : "listItem";
 
-/** The selection menu shows only for text that the user can edit. */
+/**
+ * The selection menu shows only for text that the user can edit: a text
+ * selection, or all of the note (Cmd+A makes an `AllSelection`).
+ */
 function hasEditableTextSelection(
   editor: TiptapEditor,
   state: EditorState,
 ): boolean {
   const { selection } = state;
-  if (!editor.isEditable || !(selection instanceof TextSelection)) return false;
+  const text = selection instanceof TextSelection || selection instanceof AllSelection;
+  if (!editor.isEditable || !text) return false;
   if (selection.empty) return false;
   if (!state.doc.textBetween(selection.from, selection.to).trim()) return false;
   // Code blocks and the frontmatter are code nodes.
