@@ -5,7 +5,7 @@ import CodeBlock from "@tiptap/extension-code-block";
 import TaskItem from "@tiptap/extension-task-item";
 import { TableKit } from "@tiptap/extension-table";
 import { ItchBlockMath } from "../components/editor/MathExtensions";
-import { ItchTaskList } from "../components/editor/taskListMarkdown";
+import { isolateHelperLexer, ItchTaskList } from "../components/editor/taskListMarkdown";
 import type { EditorDialect, MarkdownCodec } from "./types";
 
 /**
@@ -26,6 +26,7 @@ export function createTestCodec(dialect: EditorDialect): MarkdownCodec {
       ...dialect.extensions,
     ],
   });
+  isolateHelperLexer(manager);
   return {
     parse: (markdown) => manager.parse(markdown),
     serialize: (json) => manager.serialize(dialect.prepareForSerialize(json)),

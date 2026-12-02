@@ -3,10 +3,11 @@ import { getSchema, type JSONContent } from "@tiptap/core";
 import { MarkdownManager } from "@tiptap/markdown";
 import StarterKit from "@tiptap/starter-kit";
 import TaskItem from "@tiptap/extension-task-item";
-import { ItchTaskList } from "./taskListMarkdown";
+import { isolateHelperLexer, ItchTaskList } from "./taskListMarkdown";
 
 const extensions = [StarterKit, ItchTaskList, TaskItem.configure({ nested: true })];
 const manager = new MarkdownManager({ extensions });
+isolateHelperLexer(manager);
 const schema = getSchema(extensions);
 
 /** Parses like the editor, and fails like the editor on invalid content. */
@@ -53,6 +54,14 @@ describe("task lists in markdown", () => {
         { type: "text", text: "here", marks: [{ type: "italic" }] },
       ],
     });
+  });
+
+  it("keeps headings and paragraphs after a task list", () => {
+    const json = parse("- [ ] One\n\n## Next **step**\n\nSome *text*\n\n- [ ] Two\n\n## Last");
+    const blocks = json.content?.map((node) =>
+      node.type === "taskList" ? "taskList" : `${node.type}: ${node.content?.map((child) => child.text).join("")}`,
+    );
+    expect(blocks).toEqual(["taskList", "heading: Next step", "paragraph: Some text", "taskList", "heading: Last"]);
   });
 
   it("writes the nested list back as it was", () => {

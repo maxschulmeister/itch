@@ -474,7 +474,9 @@ test("in a file window, the answer writes into the document, also when it is unt
   const panel = page.getByRole("complementary", { name: "AI chat" });
   // A task item with a plain list in it, as models often write.
   native.aiReplies.push(
-    answer('Added the action items.\n<document>\n# Actions\n\n- [ ] Ship the release\n  - Show "+N more"\n</document>'),
+    answer(
+      'Added the action items.\n<document>\n# Actions\n\n- [ ] Ship the release\n  - Show "+N more"\n\n## Later\n\n- [ ] Plan\n</document>',
+    ),
   );
   await panel.getByRole("textbox", { name: "Message" }).fill("Action items: we ship the release");
   await page.keyboard.press("Enter");
@@ -482,6 +484,8 @@ test("in a file window, the answer writes into the document, also when it is unt
   await expect(panel.getByText("Updated the document.")).toBeVisible();
   await expect(editor).toContainText("Ship the release");
   await expect(editor.locator("li li")).toHaveText('Show "+N more"');
+  // A heading after a task list keeps its text.
+  await expect(editor.locator("h2")).toHaveText("Later");
   // The chat shows the answer without the new document.
   await expect(panel.getByText("Added the action items.")).toBeVisible();
   await expect(panel.getByText("Ship the release", { exact: true })).toHaveCount(0);

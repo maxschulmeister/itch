@@ -18,7 +18,7 @@ import Link from "@tiptap/extension-link";
 import Image from "@tiptap/extension-image";
 import { LocalImage } from "./LocalImage";
 import TaskItem from "@tiptap/extension-task-item";
-import { ItchTaskList } from "./taskListMarkdown";
+import { ItchTaskList, MarkdownHelperLexer } from "./taskListMarkdown";
 import { TableKit } from "@tiptap/extension-table";
 import { Markdown } from "@tiptap/markdown";
 import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
@@ -1178,6 +1178,7 @@ export function Editor({
       }),
       Frontmatter,
       Markdown.configure(dialect ? { marked: dialect.marked } : {}),
+      MarkdownHelperLexer,
       SearchHighlight.configure({
         matches: [],
         currentIndex: 0,
