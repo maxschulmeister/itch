@@ -1965,7 +1965,8 @@ async fn import_file_to_folder(
             .await
         {
             Ok(mut file) => {
-                if file.write_all(content.as_bytes()).await.is_err() {
+                // Flush: a tokio file can still write in the background.
+                if file.write_all(content.as_bytes()).await.is_err() || file.flush().await.is_err() {
                     // Clean up the empty file on write failure
                     let _ = fs::remove_file(&candidate).await;
                     return Err("Failed to write file".to_string());
@@ -3260,6 +3261,11 @@ async fn write_markdown_file(path: &Path, content: &str) -> Result<PathBuf, Stri
         .await
         .map_err(|e| format!("Cannot create file: {}", e))?;
     file.write_all(content.as_bytes())
+        .await
+        .map_err(|e| format!("Cannot write file: {}", e))?;
+    // A tokio file can write in the background after `write_all`: wait for it,
+    // so the file has the text when the window opens it.
+    file.flush()
         .await
         .map_err(|e| format!("Cannot write file: {}", e))?;
     Ok(file_path)
