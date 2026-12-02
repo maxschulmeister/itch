@@ -2,10 +2,11 @@ import { MarkdownManager } from "@tiptap/markdown";
 import StarterKit from "@tiptap/starter-kit";
 import Image from "@tiptap/extension-image";
 import CodeBlock from "@tiptap/extension-code-block";
+import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
 import { TableKit } from "@tiptap/extension-table";
 import { ItchBlockMath } from "../components/editor/MathExtensions";
-import { isolateHelperLexer, ItchTaskList } from "../components/editor/taskListMarkdown";
+import { isolateHelperLexer } from "../components/editor/markdownHelperLexer";
 import type { EditorDialect, MarkdownCodec } from "./types";
 
 /**
@@ -18,7 +19,7 @@ export function createTestCodec(dialect: EditorDialect): MarkdownCodec {
     extensions: [
       StarterKit.configure({ codeBlock: false, ...dialect.starterKit }),
       Image.configure({ inline: dialect.inlineImages }),
-      ItchTaskList,
+      TaskList,
       TaskItem.configure({ nested: true }),
       TableKit,
       CodeBlock,

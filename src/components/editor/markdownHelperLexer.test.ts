@@ -3,9 +3,11 @@ import { getSchema, type JSONContent } from "@tiptap/core";
 import { MarkdownManager } from "@tiptap/markdown";
 import StarterKit from "@tiptap/starter-kit";
 import TaskItem from "@tiptap/extension-task-item";
-import { isolateHelperLexer, ItchTaskList } from "./taskListMarkdown";
+import { TableKit } from "@tiptap/extension-table";
+import TaskList from "@tiptap/extension-task-list";
+import { isolateHelperLexer } from "./markdownHelperLexer";
 
-const extensions = [StarterKit, ItchTaskList, TaskItem.configure({ nested: true })];
+const extensions = [StarterKit, TaskList, TaskItem.configure({ nested: true }), TableKit];
 const manager = new MarkdownManager({ extensions });
 isolateHelperLexer(manager);
 const schema = getSchema(extensions);
@@ -19,7 +21,7 @@ function parse(markdown: string): JSONContent {
 
 const taskChildren = (json: JSONContent) => json.content?.[0].content?.[0].content ?? [];
 
-describe("task lists in markdown", () => {
+describe("markdown with nested blocks", () => {
   it("parses a plain list inside a task item, with its formatting", () => {
     const json = parse('- [ ] Plan:\n  - Show "+N more in [category]"\n  - Hide **it**');
     expect(taskChildren(json)[1]).toEqual({
@@ -62,6 +64,30 @@ describe("task lists in markdown", () => {
       node.type === "taskList" ? "taskList" : `${node.type}: ${node.content?.map((child) => child.text).join("")}`,
     );
     expect(blocks).toEqual(["taskList", "heading: Next step", "paragraph: Some text", "taskList", "heading: Last"]);
+  });
+
+  it("keeps the text of a table inside a task item", () => {
+    const json = parse("- [ ] Plan\n\n  | Head |\n  | --- |\n  | **Cell** |");
+    const text = JSON.stringify(taskChildren(json)[1]);
+    expect(text).toContain('"text":"Head"');
+    expect(text).toContain('"text":"Cell","marks":[{"type":"bold"}]');
+  });
+
+  it("keeps the second paragraph of a numbered list item", () => {
+    const json = parse("1. First\n\n   More *text*\n2. Second");
+    expect(json.content?.[0].content?.[0].content?.[1]).toEqual({
+      type: "paragraph",
+      content: [
+        { type: "text", text: "More " },
+        { type: "text", text: "text", marks: [{ type: "italic" }] },
+      ],
+    });
+  });
+
+  it("does not take a reference link from an earlier document", () => {
+    parse("- [ ] One\n\n  [ref]: https://first.example");
+    const json = parse("- [ ] Two\n\n  See [B][ref]");
+    expect(JSON.stringify(json)).not.toContain("first.example");
   });
 
   it("writes the nested list back as it was", () => {
