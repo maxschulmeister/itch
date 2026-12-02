@@ -17,8 +17,8 @@ import Placeholder from "@tiptap/extension-placeholder";
 import Link from "@tiptap/extension-link";
 import Image from "@tiptap/extension-image";
 import { LocalImage } from "./LocalImage";
-import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
+import { ItchTaskList } from "./taskListMarkdown";
 import { TableKit } from "@tiptap/extension-table";
 import { Markdown } from "@tiptap/markdown";
 import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
@@ -1164,7 +1164,7 @@ export function Editor({
             allowBase64: false,
             getNoteDir: () => noteDirRef.current,
           }),
-      TaskList,
+      ItchTaskList,
       TaskItem.configure({
         nested: true,
       }),

@@ -472,12 +472,16 @@ test("in a file window, the answer writes into the document, also when it is unt
   const editor = page.locator(".ProseMirror");
   await page.getByRole("button", { name: /^Ask AI/ }).click();
   const panel = page.getByRole("complementary", { name: "AI chat" });
-  native.aiReplies.push(answer("Added the action items.\n<document>\n# Actions\n\n- Ship the release\n</document>"));
+  // A task item with a plain list in it, as models often write.
+  native.aiReplies.push(
+    answer('Added the action items.\n<document>\n# Actions\n\n- [ ] Ship the release\n  - Show "+N more"\n</document>'),
+  );
   await panel.getByRole("textbox", { name: "Message" }).fill("Action items: we ship the release");
   await page.keyboard.press("Enter");
 
   await expect(panel.getByText("Updated the document.")).toBeVisible();
   await expect(editor).toContainText("Ship the release");
+  await expect(editor.locator("li li")).toHaveText('Show "+N more"');
   // The chat shows the answer without the new document.
   await expect(panel.getByText("Added the action items.")).toBeVisible();
   await expect(panel.getByText("Ship the release", { exact: true })).toHaveCount(0);
