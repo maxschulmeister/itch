@@ -17,8 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-latest often found no runner (December 2026); macos-14 has its own pool.
-          - platform: macos-14
+          - platform: macos-latest
             args: "--target universal-apple-darwin"
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
           - platform: ubuntu-22.04
