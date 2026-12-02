@@ -12,7 +12,37 @@ permissions:
 # The actions are pinned to commits: the jobs get signing secrets (Apple, see
 # "Choose the macOS signing", and the update key). Update a pin on purpose.
 jobs:
+  # One draft for all builds. Without it, each build job made its own draft
+  # when none existed yet: v1.2.2 had three, each with part of the files.
+  create-release:
+    runs-on: ubuntu-22.04
+    outputs:
+      id: ${{ steps.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Create the draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v$(jq -r .version package.json)"
+          # A run that starts again uses the draft of the run before.
+          id=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id" | head -n 1)
+          if [ -z "$id" ]; then
+            id=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="Itch ${tag#v}" \
+              -f body="See the release page for full details. Download the app for your platform below." \
+              -F draft=true -F prerelease=false --jq .id)
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   build-and-release:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -95,11 +125,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          # Upload to the one draft. The tag name only sets the download
+          # URLs in latest.json: a draft has no tagged URLs yet.
+          releaseId: ${{ needs.create-release.outputs.id }}
           tagName: v__VERSION__
-          releaseName: "Itch v__VERSION__"
-          releaseBody: "See the release page for full details. Download the app for your platform below."
-          releaseDraft: true
-          prerelease: false
           # The update feed: latest.json in the release. Windows updates use
           # the NSIS installer.
           updaterJsonPreferNsis: true
@@ -144,6 +173,9 @@ jobs:
 
           gh release download "$tag" --pattern "$old_deb" --dir "$work"
           gh release download "$tag" --pattern latest.json --dir "$work"
+          # Each build job adds its platform to latest.json. Stop if one got lost.
+          jq -e '.platforms | has("darwin-aarch64") and has("windows-x86_64") and has("linux-x86_64")' \
+            "$work/latest.json" > /dev/null || { echo "latest.json misses a platform"; exit 1; }
 
           # Replaces (without Conflicts) lets dpkg take over the files of an
           # installed old-name "itch" deb, also in an in-app update.
