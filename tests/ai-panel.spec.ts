@@ -467,6 +467,55 @@ test("an untitled file waits with Save until the AI answer ends", async ({ page,
   await expect.poll(() => native.count("save_untitled_file")).toBe(1);
 });
 
+test("in a file window, the answer writes into the document, also when it is untitled", async ({ page, native }) => {
+  await native.openUntitledWindow(page);
+  const editor = page.locator(".ProseMirror");
+  await page.getByRole("button", { name: /^Ask AI/ }).click();
+  const panel = page.getByRole("complementary", { name: "AI chat" });
+  native.aiReplies.push(answer("Added the action items.\n<document>\n# Actions\n\n- Ship the release\n</document>"));
+  await panel.getByRole("textbox", { name: "Message" }).fill("Action items: we ship the release");
+  await page.keyboard.press("Enter");
+
+  await expect(panel.getByText("Updated the document.")).toBeVisible();
+  await expect(editor).toContainText("Ship the release");
+  // The chat shows the answer without the new document.
+  await expect(panel.getByText("Added the action items.")).toBeVisible();
+  await expect(panel.getByText("Ship the release", { exact: true })).toHaveCount(0);
+  expect(native.aiPrompts[0].request.instruction).toContain("You can edit the document");
+  expect(native.aiPrompts[0].request.tools).toBeUndefined();
+
+  // One undo step.
+  await editor.click();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(editor).not.toContainText("Ship the release");
+});
+
+test("typing during the answer keeps the user's text, and Apply uses the answer", async ({ page, native }) => {
+  await native.openFileWindow(page);
+  const editor = page.locator(".ProseMirror");
+  await page.getByRole("button", { name: /^Ask AI/ }).click();
+  const panel = page.getByRole("complementary", { name: "AI chat" });
+  native.aiReplies.push([{ type: "delta", text: "Made it shorter.\n<document>\n# Note\n\nShort" }]);
+  await panel.getByRole("textbox", { name: "Message" }).fill("Make it shorter");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText("Writing the document…")).toBeVisible();
+
+  await editor.getByText(FILE_TEXT).click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" Typed.");
+  native.continueAnswer(page, [
+    { type: "delta", text: " text.\n</document>" },
+    { type: "done", text: "", aborted: false },
+  ]);
+  await expect(panel.getByText("Not applied: the document changed during the answer.")).toBeVisible();
+  await expect(editor).toContainText(`${FILE_TEXT} Typed.`);
+
+  await panel.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(editor).toContainText("Short text.");
+  await expect(editor).not.toContainText("Typed.");
+  await expect(panel.getByText("Updated the document.")).toBeVisible();
+});
+
 test("the chat sees an open Outline document, and its answer can replace it", async ({ page, native }) => {
   native.outline = { title: "Roadmap", text: "Ship the outline panel." };
   await native.openLibrary(page);

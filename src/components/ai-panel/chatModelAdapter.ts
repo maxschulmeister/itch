@@ -12,9 +12,11 @@ import {
   buildChatPrompt,
   continuesSession,
   messageText,
+  NOTE_BUDGET_CHARS,
   type ChatPromptInput,
   type ChatSession,
 } from "./chatPrompt";
+import { splitDocumentEdit, type DocumentEditState } from "./documentEdit";
 
 /** The AI tool, model and thinking level of the next turn. */
 export interface ChatRunSettings {
@@ -25,6 +27,14 @@ export interface ChatRunSettings {
 
 /** The context of a turn, read when the turn starts. */
 export type ChatContext = Pick<ChatPromptInput, "notes" | "folders" | "selection">;
+
+/** The document of a file window, which an answer can edit. */
+export interface ChatDocument {
+  /** Its markdown now. Null when it is not in the editor. */
+  read: () => string | null;
+  /** Replaces all of it, as one undo step. */
+  replace: (markdown: string) => void;
+}
 
 export interface ChatAdapter extends ChatModelAdapter {
   /** Stops the tool of a chat. Its open run ends as stopped. */
@@ -94,6 +104,7 @@ export function createChatAdapter({
   readContext,
   beforeTurn,
   tools: withTools = true,
+  document,
 }: {
   /** Resolves when the AI settings are loaded. */
   getSettings: () => Promise<ChatRunSettings>;
@@ -105,6 +116,8 @@ export function createChatAdapter({
   beforeTurn?: () => Promise<string | null>;
   /** False: the chat gets no tools, as in a file window. */
   tools?: boolean;
+  /** The document that the answers can edit, in a file window. */
+  document?: ChatDocument;
 }): ChatAdapter {
   const sessions = new Map<string, Session>();
   /** The turns that run now, in all chats. */
@@ -149,6 +162,15 @@ export function createChatAdapter({
     const continues = continuesSession(sessions.get(threadId), provider, tools, ids);
     if (!continues) close(threadId);
 
+    const context = await readContext();
+    if (abortSignal.aborted) return;
+    // The answer can edit the document only when the turn has all of it:
+    // the user can remove its badge, and a long note is shortened.
+    const base = document?.read() ?? null;
+    const editable =
+      base !== null && base.length <= NOTE_BUDGET_CHARS
+        ? context.notes.find((note) => note.content === base)
+        : undefined;
     const last = messages[messages.length - 1];
     const instruction = buildChatPrompt({
       history: continues
@@ -158,9 +180,9 @@ export function createChatAdapter({
             text: messageText(message),
           })),
       message: last ? messageText(last) : "",
-      ...(await readContext()),
+      ...context,
+      editableDocument: editable?.title,
     });
-    if (abortSignal.aborted) return;
 
     const session: Session = sessions.get(threadId) ?? {
       id: `chat-${crypto.randomUUID()}`,
@@ -206,7 +228,38 @@ export function createChatAdapter({
     };
     const isCall = (id: string) => (part: Part) => part.type === "tool-call" && part.toolCallId === id;
     let answered = false;
-    const result = (): ChatModelRunResult => ({ metadata, content: parts });
+    let edit: { edit: DocumentEditState; document?: string } | null = null;
+    const result = (): ChatModelRunResult => {
+      if (!editable) return { metadata, content: parts };
+      // The new document shows as the edit state, not as text.
+      let writing = false;
+      const content = parts.flatMap((part) => {
+        if (part.type !== "text") return [part];
+        const split = splitDocumentEdit(part.text);
+        writing ||= split.writing;
+        return split.text ? [{ ...part, text: split.text }] : [];
+      });
+      const custom = edit ?? (writing ? { edit: "writing" as const } : null);
+      return {
+        metadata: custom ? { custom: { ...metadata?.custom, ...custom } } : metadata,
+        content,
+      };
+    };
+    // Puts the new document of a whole answer into the editor, unless the
+    // user changed the document during the answer.
+    const applyEdit = () => {
+      const answer = parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
+      const next = splitDocumentEdit(answer).document;
+      if (next === null || !document) return;
+      if (next === base) {
+        edit = { edit: "unchanged" };
+      } else if (document.read() === base) {
+        document.replace(next);
+        edit = { edit: "applied", document: next };
+      } else {
+        edit = { edit: "changed", document: next };
+      }
+    };
     try {
       for (;;) {
         const event = await queue.next();
@@ -217,6 +270,7 @@ export function createChatAdapter({
           // only when nothing was streamed.
           if (!parts.some((part) => part.type === "text")) addText("text", event.text);
           answered = !event.aborted && !abortSignal.aborted;
+          if (answered && editable) applyEdit();
           // A run that `close` ended shows as stopped, like a Stop.
           yield event.aborted && !abortSignal.aborted
             ? { ...result(), status: { type: "incomplete", reason: "cancelled" } }

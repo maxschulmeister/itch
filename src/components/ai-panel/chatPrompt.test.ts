@@ -59,6 +59,18 @@ describe("buildChatPrompt", () => {
     );
   });
 
+  it("tells how to change a document that the answer can edit, before the message", () => {
+    const prompt = buildChatPrompt({
+      history: [],
+      message: "Add the action items",
+      notes: [{ title: "Untitled", path: "", content: "" }],
+      editableDocument: "Untitled",
+    });
+    expect(prompt).toMatch(/^<note title="Untitled">\n\n<\/note>\n\nYou can edit the document "Untitled"/);
+    expect(prompt).toContain("between a line <document> and a line </document>");
+    expect(prompt.endsWith("\n\nAdd the action items")).toBe(true);
+  });
+
   it("replays the earlier messages of a branch", () => {
     const history: ChatTurn[] = [
       { role: "user", text: "Hi" },

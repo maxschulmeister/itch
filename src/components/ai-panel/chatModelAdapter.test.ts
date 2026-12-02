@@ -334,6 +334,86 @@ describe("chat model adapter", () => {
     ]);
   });
 
+  describe("with a document that the answer can edit", () => {
+    /** A file window: the document is the open note of each turn. */
+    function documentChat(doc: { text: string; included?: boolean }) {
+      const replace = vi.fn((markdown: string) => {
+        doc.text = markdown;
+      });
+      const chat = createChatAdapter({
+        getSettings: () => Promise.resolve({ provider: "pi", model: "", thinking: "" }),
+        readContext: () =>
+          Promise.resolve({
+            notes: doc.included === false ? [] : [{ title: "Untitled", path: "", content: doc.text }],
+          }),
+        tools: false,
+        document: { read: () => doc.text, replace },
+      });
+      return { chat, replace };
+    }
+    const EDIT = "Added them.\n<document>\n- [ ] Ship\n</document>";
+
+    it("puts the new version into the editor and shows the answer without it", async () => {
+      ai.script = [{ type: "delta", text: EDIT }, { type: "done", text: EDIT, aborted: false }];
+      const doc = { text: "" };
+      const { chat, replace } = documentChat(doc);
+      const results = await run(chat, options([message("u1", "user", "Write the action items")], "a1"));
+      expect(ai.prompts[0].request.instruction).toContain('You can edit the document "Untitled"');
+      expect(replace).toHaveBeenCalledExactlyOnceWith("- [ ] Ship");
+      const last = results[results.length - 1];
+      expect(last.content).toEqual([{ type: "text", text: "Added them." }]);
+      expect(last.metadata?.custom).toEqual({ edit: "applied", document: "- [ ] Ship" });
+    });
+
+    it("shows that it writes the document while the document streams", async () => {
+      const senders = holdRuns();
+      const doc = { text: "" };
+      const { chat } = documentChat(doc);
+      const out = chat.run(options([message("u1", "user", "Write")], "a1")) as AsyncGenerator<ChatModelRunResult>;
+      const first = await out.next();
+      expect(first.value?.content).toEqual([{ type: "text", text: "Par" }]);
+      senders[0]({ type: "delta", text: "t one.\n<document>\n- [ ] Sh" });
+      const second = await out.next();
+      expect(second.value?.content).toEqual([{ type: "text", text: "Part one." }]);
+      expect(second.value?.metadata?.custom).toEqual({ edit: "writing" });
+      senders[0]({ type: "done", text: "", aborted: true });
+      await drain(out);
+    });
+
+    it("keeps the document when it changed during the answer", async () => {
+      const doc = { text: "Old" };
+      ai.promptAi.mockImplementationOnce(
+        (_p: string, sessionId: string, request: AiPromptRequest, onEvent: (e: AiEvent) => void) => {
+          ai.prompts.push({ sessionId, request });
+          doc.text = "Old, and typed";
+          onEvent({ type: "done", text: EDIT, aborted: false });
+          return Promise.resolve();
+        },
+      );
+      const { chat, replace } = documentChat(doc);
+      const results = await run(chat, options([message("u1", "user", "Write")], "a1"));
+      expect(replace).not.toHaveBeenCalled();
+      expect(doc.text).toBe("Old, and typed");
+      expect(results[results.length - 1].metadata?.custom).toEqual({ edit: "changed", document: "- [ ] Ship" });
+    });
+
+    it("keeps the document when the answer stops", async () => {
+      ai.script = [{ type: "delta", text: EDIT }, { type: "done", text: "", aborted: true }];
+      const { chat, replace } = documentChat({ text: "" });
+      await run(chat, options([message("u1", "user", "Write")], "a1"));
+      expect(replace).not.toHaveBeenCalled();
+    });
+
+    it("edits only a document that goes with the turn", async () => {
+      ai.script = [{ type: "delta", text: EDIT }, { type: "done", text: EDIT, aborted: false }];
+      const { chat, replace } = documentChat({ text: "", included: false });
+      const results = await run(chat, options([message("u1", "user", "Write")], "a1"));
+      expect(ai.prompts[0].request.instruction).not.toContain("You can edit");
+      expect(replace).not.toHaveBeenCalled();
+      expect(results[results.length - 1].content).toEqual([{ type: "text", text: EDIT }]);
+    });
+  });
+
   it("asks for an AI tool when none is installed", async () => {
     const chat = createChatAdapter({
       getSettings: () => Promise.resolve({ provider: null, model: "", thinking: "" }),

@@ -15,7 +15,8 @@ import { useNotesActions } from "../../context/NotesContext";
 import { createCheckpoint } from "../../services/checkpoints";
 import { chatStore, type ChatStore } from "../../services/aiChats";
 import { ArrowLeftIcon, ListIcon, PlusIcon, TrashIcon, XIcon } from "../icons";
-import { createChatAdapter } from "./chatModelAdapter";
+import { createChatAdapter, type ChatDocument } from "./chatModelAdapter";
+import { documentMarkdown, replaceDocument } from "../editor/AiAssist";
 import { createChatListAdapter } from "./chatThreadList";
 import { ChatThread } from "./ChatThread";
 import { PanelIconButton } from "./PanelIconButton";
@@ -89,10 +90,27 @@ export const FileAiPanel = memo(function FileAiPanel({
   const pathRef = useRef(filePath);
   pathRef.current = filePath;
   const [store] = useState(() => chatStore(() => pathRef.current));
+  // The answers edit the file in its editor, never on disk.
+  const editorRef = useRef(editor);
+  editorRef.current = editor;
+  const [document] = useState<ChatDocument>(() => ({
+    read() {
+      const current = editorRef.current;
+      // Not in the Markdown source view: the editor is not on the page then.
+      return current && !current.isDestroyed && current.isEditable && current.view.dom.isConnected
+        ? documentMarkdown(current)
+        : null;
+    },
+    replace(markdown) {
+      const current = editorRef.current;
+      if (current && !current.isDestroyed) replaceDocument(current, markdown);
+    },
+  }));
   const { chatModel, context, selectionLabel, adapter, runtime } = useChatSetup(editor, file, {
     storeKey: "file-window",
     store,
     tools: false,
+    document,
   });
   useEffect(() => registerChatBusy(adapter.isRunning), [registerChatBusy, adapter]);
   const value = useMemo(
@@ -148,6 +166,7 @@ function useChatSetup(
     store: ChatStore;
     beforeTurn?: () => Promise<string | null>;
     tools?: boolean;
+    document?: ChatDocument;
   },
 ) {
   const chatModel = useChatModel();
@@ -165,7 +184,7 @@ function useChatSetup(
     if (chatModel.ready) settingsLoaded.resolve();
   }, [chatModel.ready, settingsLoaded]);
   const { read } = context;
-  const { storeKey, store, beforeTurn, tools } = options;
+  const { storeKey, store, beforeTurn, tools, document } = options;
   const adapter = useMemo(
     () =>
       createChatAdapter({
@@ -173,8 +192,9 @@ function useChatSetup(
         readContext: read,
         beforeTurn,
         tools,
+        document,
       }),
-    [read, settingsLoaded, beforeTurn, tools],
+    [read, settingsLoaded, beforeTurn, tools, document],
   );
   useEffect(() => () => adapter.closeAll(), [adapter]);
 

@@ -175,6 +175,13 @@ export class Native {
     return null;
   }
 
+  /** Sends more events to the open answer of the last `ai_prompt`. */
+  continueAnswer(page: Page, events: Args[]) {
+    const channel = this.aiChannels.get(this.aiPrompts[this.aiPrompts.length - 1].sessionId);
+    if (!channel) throw new Error("No open answer");
+    this.sendChannel(page, channel, events);
+  }
+
   /** Sends `messages` to a Tauri `Channel` argument of `page`, in order. */
   private sendChannel(page: Page, channel: { id: number; next: number }, messages: unknown[]) {
     const first = channel.next;

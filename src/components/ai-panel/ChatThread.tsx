@@ -13,7 +13,6 @@ import {
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import remarkGfm from "remark-gfm";
-import { closeHistory } from "@tiptap/pm/history";
 import { cn } from "../../lib/utils";
 import { openExternalLink } from "../../lib/url";
 import { useOptionalNotesData } from "../../context/NotesContext";
@@ -35,9 +34,10 @@ import {
   XIcon,
 } from "../icons";
 import { AiModelOptions, AiThinkingOptions, modelLabel } from "../ai/AiModelOptions";
-import { applyMarkdown } from "../editor/AiAssist";
+import { applyMarkdown, replaceDocument } from "../editor/AiAssist";
 import { ChangedFiles } from "./ChangedFiles";
 import { messageCheckpoint, messageText } from "./chatPrompt";
+import { messageDocument, messageEdit } from "./documentEdit";
 import { noteFolders } from "../../lib/folderTree";
 import { SelectionLabelContext, usePanel, type PanelScope } from "./panelContext";
 import { isOutsideNotesFolder } from "./useChatContext";
@@ -250,7 +250,14 @@ function AssistantMessage() {
             return null;
           }}
         </MessagePrimitive.Parts>
-        <AuiIf condition={(s) => s.message.status?.type === "running" && s.message.content.length === 0}>
+        <DocumentEdit />
+        <AuiIf
+          condition={(s) =>
+            s.message.status?.type === "running" &&
+            s.message.content.length === 0 &&
+            messageEdit(s.message) !== "writing"
+          }
+        >
           <span role="status" className="text-sm text-text-muted animate-pulse">
             <span aria-hidden="true">●</span>
             <span className="sr-only">The AI is working</span>
@@ -270,10 +277,48 @@ function AssistantMessage() {
   );
 }
 
+/** What the answer did with the document of a file window. */
+function DocumentEdit() {
+  const { editor } = usePanel();
+  const edit = useAuiState((s) => messageEdit(s.message));
+  const document = useAuiState((s) => messageDocument(s.message));
+  const running = useAuiState((s) => s.message.status?.type === "running");
+  const [appliedLater, setAppliedLater] = useState(false);
+  if (!edit || (edit === "writing" && !running)) return null;
+  if (edit === "writing") {
+    return <p role="status" className="my-1 text-xs text-text-muted animate-pulse">Writing the document…</p>;
+  }
+  if (edit === "changed" && !appliedLater) {
+    return (
+      <p role="status" className="my-1 text-xs text-text-muted">
+        Not applied: the document changed during the answer.{" "}
+        <button
+          type="button"
+          disabled={!editor || document === null}
+          onClick={() => {
+            if (!editor || editor.isDestroyed || document === null) return;
+            replaceDocument(editor, document);
+            setAppliedLater(true);
+          }}
+          className="font-medium text-text underline-offset-2 hover:underline cursor-pointer"
+        >
+          Apply
+        </button>
+      </p>
+    );
+  }
+  return (
+    <p role="status" className="my-1 text-xs text-text-muted">
+      {edit === "unchanged" ? "The document needs no change." : "Updated the document."}
+    </p>
+  );
+}
+
 function AssistantActions() {
   const { editor, context, restore } = usePanel();
   const actionBarClass = useActionBarClass();
-  const text = useAuiState((s) => messageText(s.message));
+  // The new document of an answer that edited it.
+  const text = useAuiState((s) => messageDocument(s.message) ?? messageText(s.message));
   const checkpoint = useAuiState((s) => messageCheckpoint(s.message));
   const [copied, setCopied] = useState(false);
   const running = useAuiState((s) => s.thread.isRunning);
@@ -283,9 +328,8 @@ function AssistantActions() {
     if (target === "cursor") applyMarkdown(editor, { from: to, to }, text, "insert");
     else if (target === "selection") applyMarkdown(editor, { from, to }, text, "replace");
     else {
-      // Its own undo step, also right after an edit: Cmd+Z is the way back.
-      editor.view.dispatch(closeHistory(editor.state.tr));
-      applyMarkdown(editor, { from: 0, to: editor.state.doc.content.size }, text, "replace");
+      replaceDocument(editor, text);
+      editor.commands.focus();
     }
   };
 

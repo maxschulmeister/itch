@@ -3,6 +3,7 @@ import { Extension, type Editor as TiptapEditor } from "@tiptap/core";
 import { ReactRenderer } from "@tiptap/react";
 import type { Fragment, Node as PMNode } from "@tiptap/pm/model";
 import { DOMSerializer } from "@tiptap/pm/model";
+import { closeHistory } from "@tiptap/pm/history";
 import {
   Plugin,
   PluginKey,
@@ -247,6 +248,16 @@ export function applyMarkdown(
     .focus()
     .insertContentAt(range, paragraph ? paragraph.content : content)
     .run();
+}
+
+/** Replaces all of the document with the markdown, as its own undo step. */
+export function replaceDocument(editor: TiptapEditor, markdown: string) {
+  // Its own undo step, also right after an edit: Cmd+Z is the way back.
+  editor.view.dispatch(closeHistory(editor.state.tr));
+  editor.commands.insertContentAt(
+    { from: 0, to: editor.state.doc.content.size },
+    parseMarkdown(editor, markdown),
+  );
 }
 
 /**

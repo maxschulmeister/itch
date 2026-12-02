@@ -1,8 +1,9 @@
 import type { ThreadMessage } from "@assistant-ui/react";
 import type { AiProvider, AiToolAccess } from "../../services/inlineAi";
+import { documentEditInstruction } from "./documentEdit";
 
 /** Maximum characters of one note in a prompt, like the inline AI. */
-const NOTE_BUDGET_CHARS = 24_000;
+export const NOTE_BUDGET_CHARS = 24_000;
 
 /** The CLI session of a chat: its tool, tool access, and the message ids it has seen. */
 export interface ChatSession {
@@ -66,6 +67,8 @@ export interface ChatPromptInput {
   /** Folders that the user mentions, relative to the notes folder. */
   folders?: string[];
   selection?: { title: string; text: string };
+  /** The title of the document that the answer can edit (see `documentEdit`). */
+  editableDocument?: string;
 }
 
 function attribute(value: string): string {
@@ -85,6 +88,7 @@ export function buildChatPrompt({
   notes,
   folders = [],
   selection,
+  editableDocument,
 }: ChatPromptInput): string {
   const parts: string[] = [];
   if (history.length > 0) {
@@ -114,6 +118,7 @@ export function buildChatPrompt({
       `<selection note="${attribute(selection.title)}">\n${shorten(selection.text)}\n</selection>`,
     );
   }
+  if (editableDocument !== undefined) parts.push(documentEditInstruction(editableDocument));
   parts.push(message);
   return parts.join("\n\n");
 }
