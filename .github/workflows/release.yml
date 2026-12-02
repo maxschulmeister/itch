@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       id: ${{ steps.release.outputs.id }}
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -40,6 +41,7 @@ jobs:
               -F draft=true -F prerelease=false --jq .id)
           fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build-and-release:
     needs: create-release
@@ -126,9 +128,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # Upload to the one draft. The tag name only sets the download
-          # URLs in latest.json: a draft has no tagged URLs yet.
+          # URLs in latest.json: a draft has no tagged URLs yet. With a
+          # release id, the action does not replace __VERSION__ in it.
           releaseId: ${{ needs.create-release.outputs.id }}
-          tagName: v__VERSION__
+          tagName: ${{ needs.create-release.outputs.tag }}
           # The update feed: latest.json in the release. Windows updates use
           # the NSIS installer.
           updaterJsonPreferNsis: true
@@ -173,9 +176,13 @@ jobs:
 
           gh release download "$tag" --pattern "$old_deb" --dir "$work"
           gh release download "$tag" --pattern latest.json --dir "$work"
-          # Each build job adds its platform to latest.json. Stop if one got lost.
+          # Each build job adds its platform to latest.json. Stop if one got
+          # lost, or if a download URL is not the one of this tag.
           jq -e '.platforms | has("darwin-aarch64") and has("windows-x86_64") and has("linux-x86_64")' \
             "$work/latest.json" > /dev/null || { echo "latest.json misses a platform"; exit 1; }
+          jq -e --arg prefix "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/" \
+            '[.platforms[].url | startswith($prefix)] | all' \
+            "$work/latest.json" > /dev/null || { echo "latest.json has a wrong download URL"; exit 1; }
 
           # Replaces (without Conflicts) lets dpkg take over the files of an
           # installed old-name "itch" deb, also in an in-app update.
