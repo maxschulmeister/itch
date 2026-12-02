@@ -397,6 +397,18 @@ describe("chat model adapter", () => {
       expect(results[results.length - 1].metadata?.custom).toEqual({ edit: "changed", document: "- [ ] Ship" });
     });
 
+    it("keeps the answer when its document does not fit the editor", async () => {
+      ai.script = [{ type: "delta", text: EDIT }, { type: "done", text: EDIT, aborted: false }];
+      const { chat, replace } = documentChat({ text: "" });
+      replace.mockImplementation(() => {
+        throw new Error("Invalid content for node doc");
+      });
+      const results = await run(chat, options([message("u1", "user", "Write")], "a1"));
+      const last = results[results.length - 1];
+      expect(last.content).toEqual([{ type: "text", text: "Added them." }]);
+      expect(last.metadata?.custom).toEqual({ edit: "failed", document: "- [ ] Ship" });
+    });
+
     it("keeps the document when the answer stops", async () => {
       ai.script = [{ type: "delta", text: EDIT }, { type: "done", text: "", aborted: true }];
       const { chat, replace } = documentChat({ text: "" });

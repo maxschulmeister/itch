@@ -33,10 +33,11 @@ export interface DocumentEdit {
 
 /**
  * What an answer did with the document: `writing` while it streams the new
- * version, then `applied`, `unchanged`, or `changed` when the user changed
- * the document during the answer (Itch keeps the user's version).
+ * version, then `applied`, `unchanged`, `changed` when the user changed the
+ * document during the answer (Itch keeps the user's version), or `failed`
+ * when the new version does not fit the editor.
  */
-const EDIT_STATES = ["writing", "applied", "unchanged", "changed"] as const;
+const EDIT_STATES = ["writing", "applied", "unchanged", "changed", "failed"] as const;
 export type DocumentEditState = (typeof EDIT_STATES)[number];
 
 const isEditState = (value: unknown): value is DocumentEditState =>

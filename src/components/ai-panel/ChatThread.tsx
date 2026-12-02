@@ -302,6 +302,13 @@ function DocumentEdit() {
       </p>
     );
   }
+  if (edit === "failed") {
+    return (
+      <p role="alert" className="my-1 text-xs text-red-600 dark:text-red-400">
+        Could not put this version into the document. Use Copy to get it.
+      </p>
+    );
+  }
   return (
     <p role="status" className="my-1 text-xs text-text-muted">
       {edit === "unchanged" ? "The document needs no change." : "Updated the document."}

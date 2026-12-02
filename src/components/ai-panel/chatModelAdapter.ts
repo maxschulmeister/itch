@@ -264,8 +264,14 @@ export function createChatAdapter({
       if (next === base) {
         edit = { edit: "unchanged" };
       } else if (document.read() === base) {
-        document.replace(next);
-        edit = { edit: "applied", document: next };
+        // The editor can reject the markdown: the answer keeps the version.
+        try {
+          document.replace(next);
+          edit = { edit: "applied", document: next };
+        } catch (error) {
+          console.error("Failed to apply the document edit:", error);
+          edit = { edit: "failed", document: next };
+        }
       } else {
         edit = { edit: "changed", document: next };
       }
