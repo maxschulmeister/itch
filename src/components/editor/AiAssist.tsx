@@ -250,14 +250,20 @@ export function applyMarkdown(
     .run();
 }
 
+/**
+ * True when the editor is on the page and takes edits. In the Markdown
+ * source view it is not: leaving that view replaces its content.
+ */
+export function editorShown(editor: TiptapEditor): boolean {
+  return !editor.isDestroyed && editor.isEditable && editor.view.dom.isConnected;
+}
+
 /** Replaces all of the document with the markdown, as its own undo step. */
 export function replaceDocument(editor: TiptapEditor, markdown: string) {
+  const content = parseMarkdown(editor, markdown);
   // Its own undo step, also right after an edit: Cmd+Z is the way back.
   editor.view.dispatch(closeHistory(editor.state.tr));
-  editor.commands.insertContentAt(
-    { from: 0, to: editor.state.doc.content.size },
-    parseMarkdown(editor, markdown),
-  );
+  editor.commands.insertContentAt({ from: 0, to: editor.state.doc.content.size }, content);
 }
 
 /**

@@ -13,6 +13,7 @@ import {
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import remarkGfm from "remark-gfm";
+import type { Editor as TiptapEditor } from "@tiptap/react";
 import { cn } from "../../lib/utils";
 import { openExternalLink } from "../../lib/url";
 import { useOptionalNotesData } from "../../context/NotesContext";
@@ -34,7 +35,7 @@ import {
   XIcon,
 } from "../icons";
 import { AiModelOptions, AiThinkingOptions, modelLabel } from "../ai/AiModelOptions";
-import { applyMarkdown, replaceDocument } from "../editor/AiAssist";
+import { applyMarkdown, editorShown, replaceDocument } from "../editor/AiAssist";
 import { ChangedFiles } from "./ChangedFiles";
 import { messageCheckpoint, messageText } from "./chatPrompt";
 import { messageDocument, messageEdit } from "./documentEdit";
@@ -283,23 +284,17 @@ function DocumentEdit() {
   const edit = useAuiState((s) => messageEdit(s.message));
   const document = useAuiState((s) => messageDocument(s.message));
   const running = useAuiState((s) => s.message.status?.type === "running");
-  const [appliedLater, setAppliedLater] = useState(false);
   if (!edit || (edit === "writing" && !running)) return null;
   if (edit === "writing") {
     return <p role="status" className="my-1 text-xs text-text-muted animate-pulse">Writing the document…</p>;
   }
-  if (edit === "changed" && !appliedLater) {
+  if (edit === "changed") {
     return (
       <p role="status" className="my-1 text-xs text-text-muted">
-        Not applied: the document changed during the answer.{" "}
+        You changed the document during the answer, so it kept your version.{" "}
         <button
           type="button"
-          disabled={!editor || document === null}
-          onClick={() => {
-            if (!editor || editor.isDestroyed || document === null) return;
-            replaceDocument(editor, document);
-            setAppliedLater(true);
-          }}
+          onClick={() => document !== null && replaceWithAnswer(editor, document)}
           className="font-medium text-text underline-offset-2 hover:underline cursor-pointer"
         >
           Apply
@@ -314,6 +309,13 @@ function DocumentEdit() {
   );
 }
 
+/** Replaces the document with an answer, then puts the cursor back in it. */
+function replaceWithAnswer(editor: TiptapEditor | null, markdown: string) {
+  if (!editor || !editorShown(editor)) return;
+  replaceDocument(editor, markdown);
+  editor.commands.focus();
+}
+
 function AssistantActions() {
   const { editor, context, restore } = usePanel();
   const actionBarClass = useActionBarClass();
@@ -323,14 +325,11 @@ function AssistantActions() {
   const [copied, setCopied] = useState(false);
   const running = useAuiState((s) => s.thread.isRunning);
   const apply = (target: "cursor" | "selection" | "document") => {
-    if (!editor || editor.isDestroyed || !editor.isEditable || !text.trim()) return;
+    if (!editor || !editorShown(editor) || !text.trim()) return;
     const { from, to } = editor.state.selection;
     if (target === "cursor") applyMarkdown(editor, { from: to, to }, text, "insert");
     else if (target === "selection") applyMarkdown(editor, { from, to }, text, "replace");
-    else {
-      replaceDocument(editor, text);
-      editor.commands.focus();
-    }
+    else replaceWithAnswer(editor, text);
   };
 
   return (

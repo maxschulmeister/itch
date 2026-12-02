@@ -16,7 +16,7 @@ import { createCheckpoint } from "../../services/checkpoints";
 import { chatStore, type ChatStore } from "../../services/aiChats";
 import { ArrowLeftIcon, ListIcon, PlusIcon, TrashIcon, XIcon } from "../icons";
 import { createChatAdapter, type ChatDocument } from "./chatModelAdapter";
-import { documentMarkdown, replaceDocument } from "../editor/AiAssist";
+import { documentMarkdown, editorShown, replaceDocument } from "../editor/AiAssist";
 import { createChatListAdapter } from "./chatThreadList";
 import { ChatThread } from "./ChatThread";
 import { PanelIconButton } from "./PanelIconButton";
@@ -96,10 +96,7 @@ export const FileAiPanel = memo(function FileAiPanel({
   const [document] = useState<ChatDocument>(() => ({
     read() {
       const current = editorRef.current;
-      // Not in the Markdown source view: the editor is not on the page then.
-      return current && !current.isDestroyed && current.isEditable && current.view.dom.isConnected
-        ? documentMarkdown(current)
-        : null;
+      return current && editorShown(current) ? documentMarkdown(current) : null;
     },
     replace(markdown) {
       const current = editorRef.current;

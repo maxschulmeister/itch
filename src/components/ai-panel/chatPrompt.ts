@@ -3,7 +3,10 @@ import type { AiProvider, AiToolAccess } from "../../services/inlineAi";
 import { documentEditInstruction } from "./documentEdit";
 
 /** Maximum characters of one note in a prompt, like the inline AI. */
-export const NOTE_BUDGET_CHARS = 24_000;
+const NOTE_BUDGET_CHARS = 24_000;
+
+/** True when the prompt gets all of the text, not a shortened version. */
+export const fitsPrompt = (text: string) => text.length <= NOTE_BUDGET_CHARS;
 
 /** The CLI session of a chat: its tool, tool access, and the message ids it has seen. */
 export interface ChatSession {
@@ -76,9 +79,7 @@ function attribute(value: string): string {
 }
 
 function shorten(text: string): string {
-  return text.length > NOTE_BUDGET_CHARS
-    ? `${text.slice(0, NOTE_BUDGET_CHARS)}\n[…]`
-    : text;
+  return fitsPrompt(text) ? text : `${text.slice(0, NOTE_BUDGET_CHARS)}\n[…]`;
 }
 
 /** The prompt text of one chat turn: transcript, context, then the message. */

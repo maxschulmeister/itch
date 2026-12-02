@@ -11,8 +11,8 @@ import {
 import {
   buildChatPrompt,
   continuesSession,
+  fitsPrompt,
   messageText,
-  NOTE_BUDGET_CHARS,
   type ChatPromptInput,
   type ChatSession,
 } from "./chatPrompt";
@@ -65,6 +65,23 @@ function isObject(value: unknown): value is Record<string, ReadonlyJSONValue> {
 interface Session extends ChatSession {
   id: string;
   endRun?: () => void;
+}
+
+/**
+ * The parts to show, without the new document of the answer, and that
+ * document. The view and the edit use the same split.
+ */
+function splitParts(parts: Part[]) {
+  let writing = false;
+  let document: string | null = null;
+  const content = parts.flatMap((part) => {
+    if (part.type !== "text") return [part];
+    const split = splitDocumentEdit(part.text);
+    writing ||= split.writing;
+    document ??= split.document;
+    return split.text ? [{ ...part, text: split.text }] : [];
+  });
+  return { content, writing, document };
 }
 
 /** Turns the event callback of `promptAi` into events to await. */
@@ -168,7 +185,7 @@ export function createChatAdapter({
     // the user can remove its badge, and a long note is shortened.
     const base = document?.read() ?? null;
     const editable =
-      base !== null && base.length <= NOTE_BUDGET_CHARS
+      base !== null && fitsPrompt(base)
         ? context.notes.find((note) => note.content === base)
         : undefined;
     const last = messages[messages.length - 1];
@@ -232,13 +249,7 @@ export function createChatAdapter({
     const result = (): ChatModelRunResult => {
       if (!editable) return { metadata, content: parts };
       // The new document shows as the edit state, not as text.
-      let writing = false;
-      const content = parts.flatMap((part) => {
-        if (part.type !== "text") return [part];
-        const split = splitDocumentEdit(part.text);
-        writing ||= split.writing;
-        return split.text ? [{ ...part, text: split.text }] : [];
-      });
+      const { content, writing } = splitParts(parts);
       const custom = edit ?? (writing ? { edit: "writing" as const } : null);
       return {
         metadata: custom ? { custom: { ...metadata?.custom, ...custom } } : metadata,
@@ -248,8 +259,7 @@ export function createChatAdapter({
     // Puts the new document of a whole answer into the editor, unless the
     // user changed the document during the answer.
     const applyEdit = () => {
-      const answer = parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
-      const next = splitDocumentEdit(answer).document;
+      const next = splitParts(parts).document;
       if (next === null || !document) return;
       if (next === base) {
         edit = { edit: "unchanged" };

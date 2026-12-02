@@ -507,13 +507,23 @@ test("typing during the answer keeps the user's text, and Apply uses the answer"
     { type: "delta", text: " text.\n</document>" },
     { type: "done", text: "", aborted: false },
   ]);
-  await expect(panel.getByText("Not applied: the document changed during the answer.")).toBeVisible();
+  await expect(panel.getByText("You changed the document during the answer, so it kept your version.")).toBeVisible();
+  await expect(editor).toContainText(`${FILE_TEXT} Typed.`);
+
+  // In the Markdown source view, Apply does nothing: leaving the view would undo it.
+  await page.keyboard.press("ControlOrMeta+Shift+M");
+  await expect(editor).toBeHidden();
+  await panel.getByRole("button", { name: "Apply", exact: true }).click();
+  // Longer than the save delay: a hidden change would be saved by now.
+  await page.waitForTimeout(800);
+  expect(native.file.content).not.toContain("Short text.");
+  await page.keyboard.press("ControlOrMeta+Shift+M");
   await expect(editor).toContainText(`${FILE_TEXT} Typed.`);
 
   await panel.getByRole("button", { name: "Apply", exact: true }).click();
   await expect(editor).toContainText("Short text.");
   await expect(editor).not.toContainText("Typed.");
-  await expect(panel.getByText("Updated the document.")).toBeVisible();
+  await expect(editor).toBeFocused();
 });
 
 test("the chat sees an open Outline document, and its answer can replace it", async ({ page, native }) => {

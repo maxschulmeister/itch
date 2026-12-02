@@ -36,14 +36,16 @@ export interface DocumentEdit {
  * version, then `applied`, `unchanged`, or `changed` when the user changed
  * the document during the answer (Itch keeps the user's version).
  */
-export type DocumentEditState = "writing" | "applied" | "unchanged" | "changed";
+const EDIT_STATES = ["writing", "applied", "unchanged", "changed"] as const;
+export type DocumentEditState = (typeof EDIT_STATES)[number];
 
-const EDIT_STATES: readonly string[] = ["writing", "applied", "unchanged", "changed"];
+const isEditState = (value: unknown): value is DocumentEditState =>
+  (EDIT_STATES as readonly unknown[]).includes(value);
 
 /** What the answer did with the document, if it edited it. */
 export function messageEdit(message: Pick<ThreadMessage, "metadata">): DocumentEditState | null {
   const edit = message.metadata.custom?.edit;
-  return typeof edit === "string" && EDIT_STATES.includes(edit) ? (edit as DocumentEditState) : null;
+  return isEditState(edit) ? edit : null;
 }
 
 /** The new document of an answer that edited it. */
