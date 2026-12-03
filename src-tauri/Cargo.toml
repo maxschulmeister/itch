@@ -1,6 +1,6 @@
 [package]
 name = "Itch"
-version = "1.2.3"
+version = "1.2.4"
 description = "An offline markdown-based notes app"
 authors = ["erictli"]
 edition = "2021"
